@@ -1,0 +1,1225 @@
+///|
+priv enum FrameKind {
+  Verifying
+  Executing
+}
+
+///|
+priv struct ActiveFrame {
+  id : DepId
+  kind : FrameKind
+  label : String
+  deps : Array[DepId]
+  mut seen_deps : Map[UInt64, Bool]?
+  mut durability : Durability
+  mut cycle_tainted : Bool
+  mut fixpoint_tainted : Bool
+  mut staged_accs : Map[Int32, (() -> Unit, () -> Unit)]?
+  mut entity_marks : Map[Int32, ((Durability) -> Unit, () -> Unit)]?
+  mut disambiguators : Map[String, Int32]?
+}
+
+///|
+priv struct CycleParticipant {
+  id : DepId
+  deps : Array[DepId]
+  tainted : Bool
+  commit : (Array[DepId], Array[DepId], Durability, Bool) -> Unit
+  rollback : (Bool) -> Unit
+  evict : (Map[UInt64, Bool]) -> Unit
+}
+
+///|
+priv struct CycleHeadFrame {
+  mut participants : Array[CycleParticipant]
+}
+
+///|
+/// Coordinator holding revision state, durability timestamps, table vtables,
+/// active call stack, transactional fixpoint state, eviction hooks,
+/// cancellation token, observer hook, and counters.
+struct Runtime {
+  mut revision : Int64
+  last_changed_by_durability : FixedArray[Int64]
+  tables : Array[TableOps]
+  active_stack : Array[ActiveFrame]
+  active_index : Map[UInt64, Int32]
+  cycle_heads : Array[CycleHeadFrame]
+  acc_reset_hooks : Map[UInt64, Map[Int32, () -> (() -> Unit, () -> Unit)]]
+  entity_reset_hooks : Map[UInt64, Map[Int32, () -> (
+    (Durability) -> Unit,
+    () -> Unit,
+  )]]
+  evict_listeners : Array[(DepId) -> Unit]
+  mut cancel_token : CancelToken?
+  mut observer : ((Event) -> Unit)?
+  mut batch_depth : Int32
+  mut batch_dirty : Bool
+  mut batch_rev : Int64
+  mut eviction_batch_depth : Int32
+  mut eviction_batch_bumped : Bool
+  mut defer_lru_depth : Int32
+  deferred_lru_evicts : Array[() -> Unit]
+  mut untracked_depth : Int32
+  mut fixpoint_epoch : Int32
+  slots : Map[String, Error]
+  top_disambiguators : Map[String, Int32]
+  mut raw_compute_slot : String?
+  counters : RuntimeCounters
+}
+
+///|
+/// Creates a fresh incremental `Runtime` starting at revision `R1`.
+pub fn Runtime::new() -> Runtime {
+  {
+    revision: 1L,
+    last_changed_by_durability: [1L, 1L, 1L],
+    tables: [],
+    active_stack: [],
+    active_index: Map([]),
+    cycle_heads: [],
+    acc_reset_hooks: Map([]),
+    entity_reset_hooks: Map([]),
+    evict_listeners: [],
+    cancel_token: None,
+    observer: None,
+    batch_depth: 0,
+    batch_dirty: false,
+    batch_rev: 1L,
+    eviction_batch_depth: 0,
+    eviction_batch_bumped: false,
+    defer_lru_depth: 0,
+    deferred_lru_evicts: [],
+    untracked_depth: 0,
+    fixpoint_epoch: 0,
+    slots: Map([]),
+    top_disambiguators: Map([]),
+    raw_compute_slot: None,
+    counters: RuntimeCounters::new(),
+  }
+}
+
+///|
+/// Returns the current `Revision`.
+pub fn Runtime::revision(self : Runtime) -> Revision {
+  Revision::from_raw(self.revision)
+}
+
+///|
+/// Returns the lazy per-`Runtime` ingredient slot registered under `key`,
+/// initializing it via `init` on first access.
+///
+/// Keeps decentralized `#@cambium.{input,tracked,interned,accumulator}`
+/// ingredients scoped strictly to this `Runtime` instance with zero global
+/// mutable state.
+pub fn Runtime::get_or_init_slot(
+  self : Runtime,
+  key : String,
+  init : () -> Error,
+) -> Error {
+  match self.slots.get(key) {
+    Some(slot) => slot
+    None => {
+      let slot = init()
+      self.slots[key] = slot
+      slot
+    }
+  }
+}
+
+///|
+/// Returns the number of lazily registered ingredient slots attached to this `Runtime`.
+pub fn Runtime::slot_count(self : Runtime) -> Int32 {
+  self.slots.length()
+}
+
+///|
+/// Arms a one-shot raw compute bypass for `slot_key` while running `f`,
+/// restoring any prior state on exit.
+pub fn[T] Runtime::with_raw_compute(
+  self : Runtime,
+  slot_key : String,
+  f : () -> T raise CambiumError,
+) -> T raise CambiumError {
+  let prev = self.raw_compute_slot
+  self.raw_compute_slot = Some(slot_key)
+  defer {
+    self.raw_compute_slot = prev
+  }
+  f()
+}
+
+///|
+/// Consumes and returns `true` if a one-shot raw compute bypass is armed for
+/// `slot_key`.
+pub fn Runtime::take_raw_compute(self : Runtime, slot_key : String) -> Bool {
+  match self.raw_compute_slot {
+    Some(k) if k == slot_key => {
+      self.raw_compute_slot = None
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Returns a deterministic per-query-frame sequence disambiguator (`0, 1, 2, ...`)
+/// for `tag` inside an executing query, resetting automatically on each
+/// re-execution of the creator query. Outside a query frame, allocates a
+/// monotonic per-`Runtime` sequence number.
+pub fn Runtime::next_disambiguator(self : Runtime, tag : String) -> Int32 {
+  match self.top_executing_frame() {
+    Some(frame) =>
+      match frame.disambiguators {
+        Some(m) => {
+          let n = m.get(tag).unwrap_or(0)
+          m[tag] = n + 1
+          n
+        }
+        None => {
+          let m : Map[String, Int32] = Map([])
+          m[tag] = 1
+          frame.disambiguators = Some(m)
+          0
+        }
+      }
+    None => {
+      let n = self.top_disambiguators.get(tag).unwrap_or(0)
+      self.top_disambiguators[tag] = n + 1
+      n
+    }
+  }
+}
+
+///|
+/// Returns `true` when executing or verifying inside a tracked `Memo` query.
+pub fn Runtime::is_in_query(self : Runtime) -> Bool {
+  !self.active_stack.is_empty()
+}
+
+///|
+/// Returns `true` when iterating inside an active fixpoint cycle.
+fn Runtime::is_in_cycle(self : Runtime) -> Bool {
+  !self.cycle_heads.is_empty()
+}
+
+///|
+/// Attaches a cooperative `CancelToken` checked during query execution and
+/// deep dependency verification.
+pub fn Runtime::set_cancel_token(self : Runtime, token : CancelToken) -> Unit {
+  self.cancel_token = Some(token)
+}
+
+///|
+/// Detaches any active `CancelToken`.
+pub fn Runtime::clear_cancel_token(self : Runtime) -> Unit {
+  self.cancel_token = None
+}
+
+///|
+fn Runtime::restore_cancel_token(self : Runtime, token : CancelToken?) -> Unit {
+  self.cancel_token = token
+}
+
+///|
+/// Runs `f` with `token` temporarily installed as the active `CancelToken`,
+/// restoring the previous token on exit (even if `f` raises).
+pub fn[T] Runtime::with_cancel_token(
+  self : Runtime,
+  token : CancelToken,
+  f : () -> T raise CambiumError,
+) -> T raise CambiumError {
+  let prev = self.cancel_token
+  self.cancel_token = Some(token)
+  defer self.restore_cancel_token(prev)
+  f()
+}
+
+///|
+/// Checks the attached `CancelToken` and raises `CambiumError::Cancelled` if set.
+pub fn Runtime::check_cancelled(self : Runtime) -> Unit raise CambiumError {
+  match self.cancel_token {
+    Some(tok) =>
+      if tok.cancelled {
+        self.counters.cancellations += 1
+        self.emit(.DidCancel)
+        raise Cancelled
+      }
+    None => ()
+  }
+}
+
+///|
+/// Installs a structured event observer for tracing and test assertions.
+pub fn Runtime::set_observer(
+  self : Runtime,
+  observer : (Event) -> Unit,
+) -> Unit {
+  self.observer = Some(observer)
+}
+
+///|
+/// Removes the installed event observer.
+pub fn Runtime::clear_observer(self : Runtime) -> Unit {
+  self.observer = None
+}
+
+///|
+fn Runtime::emit(self : Runtime, ev : Event) -> Unit {
+  match self.observer {
+    Some(obs) => obs(ev)
+    None => ()
+  }
+}
+
+///|
+/// Returns current instrumentation counters.
+pub fn Runtime::stats(self : Runtime) -> Stats {
+  self.counters.snapshot()
+}
+
+///|
+/// Resets all instrumentation counters to zero without affecting cached values.
+pub fn Runtime::reset_stats(self : Runtime) -> Unit {
+  self.counters.reset()
+}
+
+///|
+fn Runtime::exit_untracked(self : Runtime) -> Unit {
+  self.untracked_depth -= 1
+}
+
+///|
+/// Runs `f` without recording any dependencies in the currently executing query.
+pub fn[T] Runtime::untracked(
+  self : Runtime,
+  f : () -> T raise CambiumError,
+) -> T raise CambiumError {
+  self.untracked_depth += 1
+  defer self.exit_untracked()
+  f()
+}
+
+///|
+/// Clears all memo caches, accumulator entries/scopes, and resets side-effect
+/// hooks while preserving base `Input` values and `Interner` tables.
+///
+/// Raises `CambiumError::MutationDuringQuery` if invoked inside a query.
+pub fn Runtime::clear_caches(self : Runtime) -> Unit raise CambiumError {
+  if !self.active_stack.is_empty() {
+    raise MutationDuringQuery("clear_caches")
+  }
+  self.begin_eviction_batch()
+  defer self.end_eviction_batch()
+  for ops in self.tables {
+    (ops.clear_cache)()
+  }
+  self.acc_reset_hooks.clear()
+  self.entity_reset_hooks.clear()
+}
+
+///|
+/// Coalesces all input mutations performed inside `f` under a single `Revision`.
+///
+/// Returns `true` if at least one mutation occurred and bumped the revision.
+/// Raises `CambiumError::MutationDuringQuery` if invoked inside a query.
+pub fn Runtime::batch(
+  self : Runtime,
+  f : () -> Unit raise CambiumError,
+) -> Bool raise CambiumError {
+  if !self.active_stack.is_empty() {
+    raise MutationDuringQuery("batch")
+  }
+  let outer = self.batch_depth == 0
+  let start_changes = self.counters.input_changes
+  if outer {
+    self.batch_dirty = false
+  }
+  self.batch_depth += 1
+  defer {
+    self.batch_depth -= 1
+    if outer {
+      self.batch_dirty = false
+    }
+  }
+  f()
+  self.counters.input_changes > start_changes
+}
+
+///|
+/// Reclaims stale memo slots, tombstoned input slots, and tombstoned entities
+/// last accessed strictly before `min_revision` (defaults to current revision).
+///
+/// Raises `CambiumError::MutationDuringQuery` if invoked inside a query.
+pub fn Runtime::sweep(
+  self : Runtime,
+  min_revision? : Revision,
+) -> SweepStats raise CambiumError {
+  if !self.active_stack.is_empty() {
+    raise MutationDuringQuery("sweep")
+  }
+  let cutoff = match min_revision {
+    Some(r) => r.raw
+    None => self.revision
+  }
+  let live : Map[UInt64, Bool] = Map([])
+  for ops in self.tables {
+    (ops.mark_live)(cutoff, live)
+  }
+  let mut evicted_memos = 0
+  let mut evicted_inputs = 0
+  let mut evicted_entities = 0
+  self.begin_eviction_batch()
+  defer self.end_eviction_batch()
+  for ops in self.tables {
+    let counts : #(
+      memos : Int32,
+      inputs : Int32,
+      entities : Int32,
+    ) = (ops.sweep)(cutoff, live)
+    let #(memos~, inputs~, entities~) = counts
+    evicted_memos += memos
+    evicted_inputs += inputs
+    evicted_entities += entities
+  }
+  let st : SweepStats = { evicted_memos, evicted_inputs, evicted_entities, }
+  self.counters.sweeps += 1
+  self.emit(.DidSweep(stats=st))
+  st
+}
+
+///|
+/// Convenience wrapper over `sweep` that reclaims slots last accessed more than
+/// `revisions` revisions ago (`self.revision().saturating_sub(revisions)`).
+pub fn Runtime::sweep_older_than(
+  self : Runtime,
+  revisions : Int64,
+) -> SweepStats raise CambiumError {
+  self.sweep(min_revision=self.revision().saturating_sub(revisions))
+}
+
+///|
+/// Exports the live dependency graph in Graphviz DOT format.
+pub fn Runtime::dump_dot(self : Runtime) -> String {
+  let out = StringBuilder()
+  out.write_string("digraph cambium {\n")
+  out.write_string("  rankdir=LR;\n")
+  for ops in self.tables {
+    (ops.collect_dot)(out)
+  }
+  out.write_string("}\n")
+  out.to_string()
+}
+
+///|
+/// Checks internal runtime and table invariants, returning a list of violation
+/// messages (empty when all invariants hold).
+pub fn Runtime::audit_invariants(self : Runtime) -> Array[String] {
+  let issues : Array[String] = []
+  if !self.active_stack.is_empty() {
+    issues.push(
+      "active_stack non-empty outside query (len=\{self.active_stack.length()})",
+    )
+  }
+  if !self.active_index.is_empty() {
+    issues.push(
+      "active_index non-empty outside query (len=\{self.active_index.length()})",
+    )
+  }
+  if !self.cycle_heads.is_empty() {
+    issues.push(
+      "cycle_heads non-empty outside query (len=\{self.cycle_heads.length()})",
+    )
+  }
+  if self.batch_depth != 0 {
+    issues.push("batch_depth != 0 outside batch (\{self.batch_depth})")
+  }
+  if self.batch_dirty {
+    issues.push("batch_dirty == true outside batch")
+  }
+  if self.eviction_batch_depth != 0 {
+    issues.push(
+      "eviction_batch_depth != 0 outside eviction (\{self.eviction_batch_depth})",
+    )
+  }
+  if self.eviction_batch_bumped {
+    issues.push("eviction_batch_bumped == true outside eviction")
+  }
+  if self.defer_lru_depth != 0 {
+    issues.push(
+      "defer_lru_depth != 0 outside deferred LRU (\{self.defer_lru_depth})",
+    )
+  }
+  if !self.deferred_lru_evicts.is_empty() {
+    issues.push("deferred_lru_evicts non-empty outside deferred LRU")
+  }
+  if self.untracked_depth != 0 {
+    issues.push(
+      "untracked_depth != 0 outside untracked (\{self.untracked_depth})",
+    )
+  }
+  if self.raw_compute_slot is Some(k) {
+    issues.push("raw_compute_slot still armed outside query ('\{k}')")
+  }
+  let d0 = self.last_changed_by_durability[0]
+  let d1 = self.last_changed_by_durability[1]
+  let d2 = self.last_changed_by_durability[2]
+  if d0 > self.revision || d1 > d0 || d2 > d1 {
+    issues.push(
+      "durability timestamps out of order: rev=\{self.revision} low=\{d0} med=\{d1} high=\{d2}",
+    )
+  }
+  for ops in self.tables {
+    for msg in (ops.audit)() {
+      issues.push(msg)
+    }
+  }
+  for sk, _ in self.acc_reset_hooks {
+    let dep = DepId::from_key(sk)
+    if dep.table_id < 0 ||
+      dep.table_id >= self.tables.length() ||
+      !self.dep_exists(dep) {
+      issues.push("orphan acc_reset_hooks entry for dep \{dep.dot_node()}")
+    }
+  }
+  for sk, _ in self.entity_reset_hooks {
+    let dep = DepId::from_key(sk)
+    if dep.table_id < 0 ||
+      dep.table_id >= self.tables.length() ||
+      !self.dep_exists(dep) {
+      issues.push("orphan entity_reset_hooks entry for dep \{dep.dot_node()}")
+    }
+  }
+  issues
+}
+
+///|
+fn Runtime::register_table(self : Runtime, ops : TableOps) -> Int32 {
+  let id = self.tables.length()
+  self.tables.push(ops)
+  id
+}
+
+///|
+fn Runtime::set_table_ops(
+  self : Runtime,
+  table_id : Int32,
+  ops : TableOps,
+) -> Unit {
+  self.tables[table_id] = ops
+}
+
+///|
+fn Runtime::add_evict_listener(
+  self : Runtime,
+  listener : (DepId) -> Unit,
+) -> Unit {
+  self.evict_listeners.push(listener)
+}
+
+///|
+fn Runtime::begin_eviction_batch(self : Runtime) -> Unit {
+  self.eviction_batch_depth += 1
+}
+
+///|
+fn Runtime::end_eviction_batch(self : Runtime) -> Unit {
+  self.eviction_batch_depth -= 1
+  if self.eviction_batch_depth == 0 {
+    self.eviction_batch_bumped = false
+  }
+}
+
+///|
+fn Runtime::begin_defer_lru(self : Runtime) -> Unit {
+  self.defer_lru_depth += 1
+}
+
+///|
+fn Runtime::end_defer_lru(self : Runtime) -> Unit {
+  self.defer_lru_depth -= 1
+  if self.defer_lru_depth == 0 && !self.deferred_lru_evicts.is_empty() {
+    let pending = self.deferred_lru_evicts.copy()
+    self.deferred_lru_evicts.clear()
+    self.begin_eviction_batch()
+    defer self.end_eviction_batch()
+    for evict in pending {
+      evict()
+    }
+  }
+}
+
+///|
+/// Advances `revision` (coalesced within an active eviction batch) and bumps
+/// all durability timestamps (`Low`, `Medium`, `High`) when slot eviction
+/// tombstones live entities or drops accumulator state.
+fn Runtime::bump_for_eviction(self : Runtime) -> Int64 {
+  if self.eviction_batch_depth > 0 {
+    if !self.eviction_batch_bumped {
+      self.revision += 1L
+      self.eviction_batch_bumped = true
+    }
+  } else {
+    self.revision += 1L
+  }
+  let rev = self.revision
+  for i in 0..<3 {
+    if self.last_changed_by_durability[i] < rev {
+      self.last_changed_by_durability[i] = rev
+    }
+  }
+  rev
+}
+
+///|
+fn Runtime::clear_reset_hooks(self : Runtime, id : DepId) -> Unit {
+  let sk = id.key()
+  self.acc_reset_hooks.remove(sk)
+  self.entity_reset_hooks.remove(sk)
+}
+
+///|
+fn Runtime::notify_slot_evicted(self : Runtime, id : DepId) -> Unit {
+  self.clear_reset_hooks(id)
+  for listener in self.evict_listeners {
+    listener(id)
+  }
+}
+
+///|
+fn Runtime::verify_dep(self : Runtime, id : DepId) -> Int64 raise CambiumError {
+  (self.tables[id.table_id].verify)(id.slot_idx)
+}
+
+///|
+fn Runtime::dep_durability(self : Runtime, id : DepId) -> Durability {
+  (self.tables[id.table_id].durability)(id.slot_idx)
+}
+
+///|
+fn Runtime::dep_label(self : Runtime, id : DepId) -> String {
+  (self.tables[id.table_id].label)(id.slot_idx)
+}
+
+///|
+fn Runtime::dep_changed_at(self : Runtime, id : DepId) -> Int64 {
+  (self.tables[id.table_id].changed_at)(id.slot_idx)
+}
+
+///|
+fn Runtime::dep_deps_changed_at(self : Runtime, id : DepId) -> Int64 {
+  (self.tables[id.table_id].deps_changed_at)(id.slot_idx)
+}
+
+///|
+fn Runtime::invalidate_verified_at(self : Runtime, id : DepId) -> Unit {
+  (self.tables[id.table_id].invalidate_verified_at)(id.slot_idx)
+}
+
+///|
+fn Runtime::dep_exists(self : Runtime, id : DepId) -> Bool {
+  (self.tables[id.table_id].exists)(id.slot_idx)
+}
+
+///|
+/// Marks that a query executed during an active `batch()`, ensuring any
+/// subsequent input mutation inside the same batch bumps the revision rather
+/// than reusing the already-observed `batch_rev`.
+fn Runtime::on_query_in_batch(self : Runtime) -> Unit {
+  if self.batch_depth > 0 {
+    self.batch_dirty = false
+  }
+}
+
+///|
+fn Runtime::walk_dep_transitive(
+  self : Runtime,
+  id : DepId,
+  visit : (DepId) -> Unit,
+  seen : Map[UInt64, Bool],
+) -> Unit {
+  (self.tables[id.table_id].walk_deps)(id.slot_idx, visit, seen)
+}
+
+///|
+fn Runtime::bump_revision(
+  self : Runtime,
+  durability : Durability,
+  context : String,
+) -> Int64 raise CambiumError {
+  if !self.active_stack.is_empty() {
+    raise MutationDuringQuery(context)
+  }
+  let rev = if self.batch_depth > 0 {
+    if !self.batch_dirty {
+      self.revision += 1L
+      self.batch_rev = self.revision
+      self.batch_dirty = true
+    }
+    self.batch_rev
+  } else {
+    self.revision += 1L
+    self.revision
+  }
+  let r = durability.rank()
+  for i in 0..<(r + 1) {
+    if self.last_changed_by_durability[i] < rev {
+      self.last_changed_by_durability[i] = rev
+    }
+  }
+  self.counters.input_changes += 1
+  self.emit(
+    .DidSetInput(name=context, revision=Revision::from_raw(rev), durability~),
+  )
+  rev
+}
+
+///|
+/// Returns the last `Revision` at which any input of `durability` (or higher) changed.
+pub fn Runtime::last_changed_at(
+  self : Runtime,
+  durability : Durability,
+) -> Revision {
+  Revision::from_raw(self.last_changed_by_durability[durability.rank()])
+}
+
+///|
+fn Runtime::last_changed_at_raw(
+  self : Runtime,
+  durability : Durability,
+) -> Int64 {
+  self.last_changed_by_durability[durability.rank()]
+}
+
+///|
+fn Runtime::has_verifying_frame(self : Runtime) -> Bool {
+  for f in self.active_stack {
+    if f.kind is FrameKind::Verifying {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn Runtime::active_pos(self : Runtime, id : DepId) -> Int32? {
+  self.active_index.get(id.key())
+}
+
+///|
+fn Runtime::build_cycle_chain(
+  self : Runtime,
+  start_idx : Int32,
+  label : String,
+) -> Array[String] {
+  let chain : Array[String] = []
+  for j in start_idx..<self.active_stack.length() {
+    chain.push(self.active_stack[j].label)
+  }
+  chain.push(label)
+  chain
+}
+
+///|
+fn Runtime::mark_cycle_tainted(self : Runtime, start_idx : Int32) -> Unit {
+  for j in start_idx..<self.active_stack.length() {
+    self.active_stack[j].cycle_tainted = true
+  }
+}
+
+///|
+fn Runtime::mark_fixpoint_tainted(self : Runtime, start_idx : Int32) -> Unit {
+  for j in start_idx..<self.active_stack.length() {
+    self.active_stack[j].fixpoint_tainted = true
+  }
+}
+
+///|
+fn Runtime::mark_top_frame_fixpoint_tainted(self : Runtime) -> Unit {
+  match self.top_executing_frame() {
+    Some(frame) => {
+      frame.fixpoint_tainted = true
+    }
+    None => ()
+  }
+}
+
+///|
+fn Runtime::push_cycle_head(self : Runtime) -> Unit {
+  self.cycle_heads.push({ participants: [], })
+}
+
+///|
+fn Runtime::pop_cycle_head(self : Runtime) -> CycleHeadFrame {
+  match self.cycle_heads.pop() {
+    Some(h) => h
+    None => abort("cambium internal error: cycle_heads underflow")
+  }
+}
+
+///|
+fn Runtime::top_cycle_head(self : Runtime) -> CycleHeadFrame? {
+  let len = self.cycle_heads.length()
+  if len == 0 { None } else { Some(self.cycle_heads[len - 1]) }
+}
+
+///|
+/// Returns `true` when `dep_id` is already staged in a strictly enclosing
+/// `CycleHeadFrame` (completed before the innermost fixpoint head started,
+/// hence invariant across iterations of the innermost head).
+fn Runtime::is_staged_in_enclosing_cycle(
+  self : Runtime,
+  dep_id : DepId,
+) -> Bool {
+  let n = self.cycle_heads.length()
+  if n <= 1 {
+    return false
+  }
+  let key = dep_id.key()
+  for i in 0..<(n - 1) {
+    let head = self.cycle_heads[i]
+    for p in head.participants {
+      if p.id.key() == key {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Rolls back and removes any prior staged participant for `dep_id` in the
+/// innermost active cycle head before re-executing `dep_id`.
+fn Runtime::rollback_cycle_participant(self : Runtime, dep_id : DepId) -> Unit {
+  match self.top_cycle_head() {
+    None => ()
+    Some(head) => {
+      let key = dep_id.key()
+      let mut found_idx = -1
+      for j in 0..<head.participants.length() {
+        if head.participants[j].id.key() == key {
+          found_idx = j
+          break
+        }
+      }
+      if found_idx >= 0 {
+        let old = head.participants[found_idx]
+        let kept : Array[CycleParticipant] = []
+        for j in 0..<head.participants.length() {
+          if j != found_idx {
+            kept.push(head.participants[j])
+          }
+        }
+        head.participants = kept
+        (old.rollback)(false)
+      }
+    }
+  }
+}
+
+///|
+fn Runtime::register_cycle_participant(
+  self : Runtime,
+  participant : CycleParticipant,
+) -> Unit {
+  match self.top_cycle_head() {
+    Some(head) => {
+      let key = participant.id.key()
+      for i in 0..<head.participants.length() {
+        if head.participants[i].id.key() == key {
+          head.participants[i] = participant
+          return
+        }
+      }
+      head.participants.push(participant)
+    }
+    None => ()
+  }
+}
+
+///|
+fn Runtime::push_frame(
+  self : Runtime,
+  id : DepId,
+  kind : FrameKind,
+  label : String,
+) -> Unit {
+  let idx = self.active_stack.length()
+  self.active_index[id.key()] = idx
+  self.active_stack.push(
+    {
+      id,
+      kind,
+      label,
+      deps: [],
+      seen_deps: None,
+      durability: Durability::High,
+      cycle_tainted: false,
+      fixpoint_tainted: false,
+      staged_accs: None,
+      entity_marks: None,
+      disambiguators: None,
+    },
+  )
+}
+
+///|
+fn Runtime::pop_frame(self : Runtime) -> ActiveFrame {
+  match self.active_stack.pop() {
+    Some(frame) => {
+      self.active_index.remove(frame.id.key())
+      frame
+    }
+    None => abort("cambium internal error: active_stack underflow")
+  }
+}
+
+///|
+fn Runtime::top_executing_frame(self : Runtime) -> ActiveFrame? {
+  let len = self.active_stack.length()
+  if len == 0 {
+    return None
+  }
+  let top = self.active_stack[len - 1]
+  match top.kind {
+    Executing => Some(top)
+    Verifying => None
+  }
+}
+
+///|
+fn Runtime::record_dep(
+  self : Runtime,
+  dep_id : DepId,
+  durability : Durability,
+) -> Unit {
+  if self.untracked_depth > 0 {
+    return
+  }
+  match self.top_executing_frame() {
+    Some(frame) => {
+      let key = dep_id.key()
+      match frame.seen_deps {
+        Some(map) =>
+          if !map.contains(key) {
+            map[key] = true
+            frame.deps.push(dep_id)
+          }
+        None => {
+          let mut found = false
+          for existing in frame.deps {
+            if existing.key() == key {
+              found = true
+              break
+            }
+          }
+          if !found {
+            frame.deps.push(dep_id)
+            if frame.deps.length() > 16 {
+              let map : Map[UInt64, Bool] = Map([])
+              for d in frame.deps {
+                map[d.key()] = true
+              }
+              frame.seen_deps = Some(map)
+            }
+          }
+        }
+      }
+      frame.durability = frame.durability.min(durability)
+    }
+    None => ()
+  }
+}
+
+///|
+fn frame_set_acc_hook(
+  frame : ActiveFrame,
+  acc_table_id : Int32,
+  hooks : (() -> Unit, () -> Unit),
+) -> Unit {
+  match frame.staged_accs {
+    Some(m) => {
+      m[acc_table_id] = hooks
+    }
+    None => {
+      let m : Map[Int32, (() -> Unit, () -> Unit)] = Map([])
+      m[acc_table_id] = hooks
+      frame.staged_accs = Some(m)
+    }
+  }
+}
+
+///|
+fn frame_has_acc_hook(frame : ActiveFrame, acc_table_id : Int32) -> Bool {
+  match frame.staged_accs {
+    Some(m) => m.contains(acc_table_id)
+    None => false
+  }
+}
+
+///|
+fn frame_set_entity_hook(
+  frame : ActiveFrame,
+  entity_table_id : Int32,
+  hooks : ((Durability) -> Unit, () -> Unit),
+) -> Unit {
+  match frame.entity_marks {
+    Some(m) => {
+      m[entity_table_id] = hooks
+    }
+    None => {
+      let m : Map[Int32, ((Durability) -> Unit, () -> Unit)] = Map([])
+      m[entity_table_id] = hooks
+      frame.entity_marks = Some(m)
+    }
+  }
+}
+
+///|
+fn frame_has_entity_hook(frame : ActiveFrame, entity_table_id : Int32) -> Bool {
+  match frame.entity_marks {
+    Some(m) => m.contains(entity_table_id)
+    None => false
+  }
+}
+
+///|
+fn Runtime::register_acc_reset_hook(
+  self : Runtime,
+  slot_id : DepId,
+  acc_table_id : Int32,
+  prepare : () -> (() -> Unit, () -> Unit),
+) -> Unit {
+  let sk = slot_id.key()
+  match self.acc_reset_hooks.get(sk) {
+    Some(hooks) => {
+      hooks[acc_table_id] = prepare
+    }
+    None => {
+      let hooks : Map[Int32, () -> (() -> Unit, () -> Unit)] = Map([])
+      hooks[acc_table_id] = prepare
+      self.acc_reset_hooks[sk] = hooks
+    }
+  }
+}
+
+///|
+fn Runtime::register_entity_reset_hook(
+  self : Runtime,
+  slot_id : DepId,
+  entity_table_id : Int32,
+  prepare : () -> ((Durability) -> Unit, () -> Unit),
+) -> Unit {
+  let sk = slot_id.key()
+  match self.entity_reset_hooks.get(sk) {
+    Some(hooks) => {
+      hooks[entity_table_id] = prepare
+    }
+    None => {
+      let hooks : Map[Int32, () -> ((Durability) -> Unit, () -> Unit)] = Map([])
+      hooks[entity_table_id] = prepare
+      self.entity_reset_hooks[sk] = hooks
+    }
+  }
+}
+
+///|
+fn Runtime::prepare_hooks_for_frame(
+  self : Runtime,
+  frame : ActiveFrame,
+) -> Unit {
+  let sk = frame.id.key()
+  match self.acc_reset_hooks.get(sk) {
+    None => ()
+    Some(hooks) => {
+      for acc_id, prepare in hooks {
+        if !frame_has_acc_hook(frame, acc_id) {
+          frame_set_acc_hook(frame, acc_id, prepare())
+        }
+      }
+    }
+  }
+  match self.entity_reset_hooks.get(sk) {
+    None => ()
+    Some(hooks) => {
+      for ent_id, prepare in hooks {
+        if !frame_has_entity_hook(frame, ent_id) {
+          frame_set_entity_hook(frame, ent_id, prepare())
+        }
+      }
+    }
+  }
+}
+
+///|
+fn commit_frame_side_effects(
+  frame : ActiveFrame,
+  durability : Durability,
+) -> Unit {
+  match frame.staged_accs {
+    Some(m) => {
+      for _, pair in m {
+        (pair.0)()
+      }
+    }
+    None => ()
+  }
+  match frame.entity_marks {
+    Some(m) => {
+      for _, pair in m {
+        (pair.0)(durability)
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+fn rollback_frame_side_effects(frame : ActiveFrame) -> Unit {
+  match frame.staged_accs {
+    Some(m) => {
+      for _, pair in m {
+        (pair.1)()
+      }
+    }
+    None => ()
+  }
+  match frame.entity_marks {
+    Some(m) => {
+      for _, pair in m {
+        (pair.1)()
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+fn noop_table_ops_with_audit(audit : () -> Array[String]) -> TableOps {
+  {
+    verify: _ => 1L,
+    durability: _ => Durability::High,
+    walk_deps: (_idx, _visit, _seen) => (),
+    label: idx => "uninitialized#\{idx}",
+    changed_at: _ => 1L,
+    deps_changed_at: _ => 1L,
+    invalidate_verified_at: _ => (),
+    exists: _ => false,
+    mark_live: (_cutoff, _live) => (),
+    sweep: (_cutoff, _live) => #(memos = 0, inputs = 0, entities = 0),
+    clear_cache: () => (),
+    audit,
+    collect_dot: _ => (),
+    collect_snapshot: _ => (),
+  }
+}
+
+///|
+fn noop_table_ops() -> TableOps {
+  noop_table_ops_with_audit(() => [])
+}
+
+///|
+/// Package-internal `using (rt : Runtime)` capability helpers used across
+/// `input.gmbt`, `entity.gmbt`, `accumulator.gmbt`, and `memo.gmbt` to avoid
+/// manual `self.rt` threading while keeping `pkg.generated.mbti` 100% pure.
+fn rt_revision() using (rt : Runtime) -> Int64 {
+  rt.revision
+}
+
+///|
+fn rt_in_query() using (rt : Runtime) -> Bool {
+  rt.is_in_query()
+}
+
+///|
+fn rt_in_cycle() using (rt : Runtime) -> Bool {
+  rt.is_in_cycle()
+}
+
+///|
+fn rt_check_cancelled() using (rt : Runtime) -> Unit raise CambiumError {
+  rt.check_cancelled()
+}
+
+///|
+fn rt_record_dep(dep_id : DepId, durability : Durability) using (
+  rt : Runtime,
+) -> Unit {
+  rt.record_dep(dep_id, durability)
+}
+
+///|
+fn rt_bump_revision(durability : Durability, context : String) using (
+  rt : Runtime,
+) -> Int64 raise CambiumError {
+  rt.bump_revision(durability, context)
+}
+
+///|
+fn rt_emit(ev : Event) using (rt : Runtime) -> Unit {
+  rt.emit(ev)
+}
+
+///|
+fn rt_top_executing_frame() using (rt : Runtime) -> ActiveFrame? {
+  rt.top_executing_frame()
+}
+
+///|
+fn rt_dep_exists(id : DepId) using (rt : Runtime) -> Bool {
+  rt.dep_exists(id)
+}
+
+///|
+fn rt_dep_durability(id : DepId) using (rt : Runtime) -> Durability {
+  rt.dep_durability(id)
+}
+
+///|
+fn rt_dep_changed_at(id : DepId) using (rt : Runtime) -> Int64 {
+  rt.dep_changed_at(id)
+}
+
+///|
+fn rt_dep_deps_changed_at(id : DepId) using (rt : Runtime) -> Int64 {
+  rt.dep_deps_changed_at(id)
+}
+
+///|
+fn rt_dep_label(id : DepId) using (rt : Runtime) -> String {
+  rt.dep_label(id)
+}
+
+///|
+fn rt_verify_dep(id : DepId) using (rt : Runtime) -> Int64 raise CambiumError {
+  rt.verify_dep(id)
+}
+
+///|
+fn rt_invalidate_verified_at(id : DepId) using (rt : Runtime) -> Unit {
+  rt.invalidate_verified_at(id)
+}
+
+///|
+fn rt_walk_dep_transitive(
+  id : DepId,
+  visit : (DepId) -> Unit,
+  seen : Map[UInt64, Bool],
+) using (rt : Runtime) -> Unit {
+  rt.walk_dep_transitive(id, visit, seen)
+}
+
+///|
+fn rt_notify_slot_evicted(id : DepId) using (rt : Runtime) -> Unit {
+  rt.notify_slot_evicted(id)
+}
+
+///|
+fn rt_guard_outside_query(context : String) using (
+  rt : Runtime,
+) -> Unit raise CambiumError {
+  if rt.is_in_query() {
+    raise MutationDuringQuery(context)
+  }
+}

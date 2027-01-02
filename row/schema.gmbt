@@ -1,0 +1,508 @@
+///|
+/// Extracts the key type `K` from `@cambium.Input[K, V]`.
+pub type InputKeyOf[T] = match T {
+  @cambium.Input[K, _] => K
+  Other => CompileError["cambium/row: expected @cambium.Input[K, V], got ", Other]
+}
+
+///|
+/// Extracts the value type `V` from `@cambium.Input[K, V]`.
+pub type InputValOf[T] = match T {
+  @cambium.Input[_, V] => V
+  Other => CompileError["cambium/row: expected @cambium.Input[K, V], got ", Other]
+}
+
+///|
+/// Extracts the key type `K` from `@cambium.Memo[K, V]`.
+pub type MemoKeyOf[T] = match T {
+  @cambium.Memo[K, _] => K
+  Other => CompileError["cambium/row: expected @cambium.Memo[K, V], got ", Other]
+}
+
+///|
+/// Extracts the value type `V` from `@cambium.Memo[K, V]`.
+pub type MemoValOf[T] = match T {
+  @cambium.Memo[_, V] => V
+  Other => CompileError["cambium/row: expected @cambium.Memo[K, V], got ", Other]
+}
+
+///|
+/// Resolves the key type of named input `Name` in an `Inputs` row.
+pub type DbInputKey[Inputs : NamedTuple, Name : Label] = InputKeyOf[@tuple.FieldType[Inputs, Name]]
+
+///|
+/// Resolves the value type of named input `Name` in an `Inputs` row.
+pub type DbInputVal[Inputs : NamedTuple, Name : Label] = InputValOf[@tuple.FieldType[Inputs, Name]]
+
+///|
+/// Resolves the key type of named query `Name` in a `Queries` row.
+pub type DbQueryKey[Queries : NamedTuple, Name : Label] = MemoKeyOf[@tuple.FieldType[Queries, Name]]
+
+///|
+/// Resolves the value type of named query `Name` in a `Queries` row.
+pub type DbQueryVal[Queries : NamedTuple, Name : Label] = MemoValOf[@tuple.FieldType[Queries, Name]]
+
+///|
+/// Maps a declarative `NamedTuple` schema `#(sources : (String, String), ...)`
+/// into a typed row of `@cambium.Input[K, V]` tables.
+pub type InputRow[Schema : NamedTuple] = match Schema {
+  #() => #()
+  #(K : (Key, Val), ..Rest) => #(K : @cambium.Input[Key, Val], ..InputRow[Rest])
+  #(
+    K : Other,
+    .._
+  ) => CompileError["cambium/row: InputRow expects (Key, Val) pair for field ", K, ", got ", Other]
+}
+
+///|
+/// Projects an accessible nominal `pub(all) struct` of `(K, V)` pairs into a
+/// typed `NamedTuple` of `@cambium.Input[K, V]` tables via `FromStruct[T]`.
+pub type SchemaInputRow[T] = InputRow[FromStruct[T]]
+
+///|
+/// Row-uniform capability discharged via `All[Inputs, InputTable]` over any
+/// `NamedTuple` of `@cambium.Input[K, V]` tables.
+pub(open) trait InputTable {
+  fn live_entry_count(Self) -> Int32
+  fn slot_count(Self) -> Int32
+  fn clear_entries(Self) -> Unit raise @cambium.CambiumError
+}
+
+///|
+pub impl[K, V] InputTable for @cambium.Input[K, V] with fn live_entry_count(
+  self,
+) {
+  self.live_length()
+}
+
+///|
+pub impl[K, V] InputTable for @cambium.Input[K, V] with fn slot_count(self) {
+  self.length()
+}
+
+///|
+pub impl[K, V] InputTable for @cambium.Input[K, V] with fn clear_entries(self) {
+  self.clear()
+}
+
+///|
+/// Row-uniform capability discharged via `All[Queries, QueryTable]` over any
+/// `NamedTuple` of `@cambium.Memo[K, V]` tables.
+pub(open) trait QueryTable {
+  fn cached_entry_count(Self) -> Int32
+  fn clear_cached(Self) -> Unit raise @cambium.CambiumError
+}
+
+///|
+pub impl[K, V] QueryTable for @cambium.Memo[K, V] with fn cached_entry_count(
+  self,
+) {
+  self.length()
+}
+
+///|
+pub impl[K, V] QueryTable for @cambium.Memo[K, V] with fn clear_cached(self) {
+  self.clear()
+}
+
+///|
+/// Type-level incremental query database parameterized by a `NamedTuple` row
+/// of typed `@cambium.Input` tables (`Inputs`) and a `NamedTuple` row of typed
+/// `@cambium.Memo` tables (`Queries`).
+pub struct QueryDb[Inputs, Queries] {
+  rt : @cambium.Runtime
+  inputs : Inputs
+  queries : Queries
+}
+
+///|
+/// Constructs a `QueryDb[Inputs, Queries]` binding `rt`, `inputs`, and `queries`.
+pub fn[Inputs, Queries] QueryDb::new(
+  rt : @cambium.Runtime,
+  inputs : Inputs,
+  queries : Queries,
+) -> QueryDb[Inputs, Queries] {
+  { rt, inputs, queries, }
+}
+
+///|
+/// Returns the underlying `@cambium.Runtime`.
+pub fn[Inputs, Queries] QueryDb::runtime(
+  self : QueryDb[Inputs, Queries],
+) -> @cambium.Runtime {
+  self.rt
+}
+
+///|
+/// Returns the `Inputs` row.
+pub fn[Inputs, Queries] QueryDb::inputs(
+  self : QueryDb[Inputs, Queries],
+) -> Inputs {
+  self.inputs
+}
+
+///|
+/// Returns the `Queries` row.
+pub fn[Inputs, Queries] QueryDb::queries(
+  self : QueryDb[Inputs, Queries],
+) -> Queries {
+  self.queries
+}
+
+///|
+/// Materializes an `InputRow[Schema]` by allocating one `@cambium.Input[K, V]`
+/// per schema label (named after the compile-time field label via
+/// `@tuple.label_name[K]()`).
+#graft.monomorph
+pub fn[Schema : NamedTuple] build_inputs(
+  rt : @cambium.Runtime,
+) -> InputRow[Schema] {
+  #inline match Schema {
+    #() => #()
+    #(K : (Key, Val), ..Rest) => {
+      let tbl : @cambium.Input[Key, Val] = rt.new_input(
+        name=@tuple.label_name[K](),
+      )
+      @tuple.cons_named[K](tbl, build_inputs[Rest](rt))
+    }
+    _ =>
+      @graft.compile_error!(
+        "cambium/row::build_inputs expects a NamedTuple of (Key, Val) pairs",
+      )
+  }
+}
+
+///|
+/// Materializes a typed `NamedTuple` of `@cambium.Input[K, V]` tables directly
+/// from a declarative `pub(all) struct` `T` via `FromStruct[T]`.
+#graft.monomorph
+pub fn[T] build_inputs_from_struct(rt : @cambium.Runtime) -> SchemaInputRow[T] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => build_inputs[R](rt)
+    _ =>
+      @graft.compile_error!(
+        "cambium/row::build_inputs_from_struct requires an accessible record struct whose fields are (Key, Val) pairs",
+      )
+  }
+}
+
+///|
+/// Materializes an `InputRow[Schema]` using ambient `using (rt : @cambium.Runtime)`.
+#graft.monomorph
+pub fn[Schema : NamedTuple] build_inputs_ambient() using (
+  rt : @cambium.Runtime,
+) -> InputRow[Schema] {
+  build_inputs[Schema](rt)
+}
+
+///|
+/// Materializes a `SchemaInputRow[T]` from an accessible `pub(all) struct`
+/// using ambient `using (rt : @cambium.Runtime)`.
+#graft.monomorph
+pub fn[T] build_inputs_from_struct_ambient() using (
+  rt : @cambium.Runtime,
+) -> SchemaInputRow[T] {
+  build_inputs_from_struct[T](rt)
+}
+
+///|
+/// Returns the declared field names of an accessible schema struct `T` via `FromStruct[T]`.
+#graft.monomorph
+pub fn[T] schema_field_names() -> Array[String] {
+  @tuple.struct_field_names[T]()
+}
+
+///|
+/// Reads a compile-time checked input `Name` from `db`, recording a dependency.
+#graft.monomorph
+pub fn[Inputs : NamedTuple, Queries : NamedTuple, Name : Label] get_input(
+  db : QueryDb[Inputs, Queries],
+  key : DbInputKey[Inputs, Name],
+) -> DbInputVal[Inputs, Name]? {
+  let inputs : Inputs = db.inputs()
+  let tbl = @tuple.field_get[Inputs, Name](inputs)
+  tbl.get(key)
+}
+
+///|
+/// Reads a compile-time checked input `Name` from `db` or returns `default`.
+#graft.monomorph
+pub fn[Inputs : NamedTuple, Queries : NamedTuple, Name : Label] get_input_or(
+  db : QueryDb[Inputs, Queries],
+  key : DbInputKey[Inputs, Name],
+  default : DbInputVal[Inputs, Name],
+) -> DbInputVal[Inputs, Name] {
+  let inputs : Inputs = db.inputs()
+  let tbl = @tuple.field_get[Inputs, Name](inputs)
+  tbl.get_or(key, default)
+}
+
+///|
+/// Sets a compile-time checked input `Name` in `db`, returning `true` when the
+/// revision bumped.
+#graft.monomorph
+pub fn[Inputs : NamedTuple, Queries : NamedTuple, Name : Label] set_input(
+  db : QueryDb[Inputs, Queries],
+  key : DbInputKey[Inputs, Name],
+  value : DbInputVal[Inputs, Name],
+) -> Bool raise @cambium.CambiumError {
+  let inputs : Inputs = db.inputs()
+  let tbl = @tuple.field_get[Inputs, Name](inputs)
+  tbl.set(key, value)
+}
+
+///|
+/// Sets a compile-time checked input `Name` in `db` with explicit durability.
+#graft.monomorph
+pub fn[Inputs : NamedTuple, Queries : NamedTuple, Name : Label] set_input_durability(
+  db : QueryDb[Inputs, Queries],
+  key : DbInputKey[Inputs, Name],
+  value : DbInputVal[Inputs, Name],
+  durability : @cambium.Durability,
+) -> Bool raise @cambium.CambiumError {
+  let inputs : Inputs = db.inputs()
+  let tbl = @tuple.field_get[Inputs, Name](inputs)
+  tbl.set(key, value, durability~)
+}
+
+///|
+/// Evaluates a compile-time checked memoized query `Name` in `db`.
+#graft.monomorph
+pub fn[Inputs : NamedTuple, Queries : NamedTuple, Name : Label] eval(
+  db : QueryDb[Inputs, Queries],
+  key : DbQueryKey[Queries, Name],
+) -> DbQueryVal[Queries, Name] raise @cambium.CambiumError {
+  let queries : Queries = db.queries()
+  let tbl = @tuple.field_get[Queries, Name](queries)
+  tbl.get(key)
+}
+
+///|
+/// Peeks at a compile-time checked query `Name` in `db` without recomputing.
+#graft.monomorph
+pub fn[Inputs : NamedTuple, Queries : NamedTuple, Name : Label] peek_query(
+  db : QueryDb[Inputs, Queries],
+  key : DbQueryKey[Queries, Name],
+) -> DbQueryVal[Queries, Name]? {
+  let queries : Queries = db.queries()
+  let tbl = @tuple.field_get[Queries, Name](queries)
+  tbl.peek(key)
+}
+
+///|
+/// Explains why compile-time checked query `Name` in `db` is fresh or stale.
+#graft.monomorph
+pub fn[Inputs : NamedTuple, Queries : NamedTuple, Name : Label] explain_query(
+  db : QueryDb[Inputs, Queries],
+  key : DbQueryKey[Queries, Name],
+) -> @cambium.ExplainReport {
+  let queries : Queries = db.queries()
+  let tbl = @tuple.field_get[Queries, Name](queries)
+  tbl.explain(key)
+}
+
+///|
+/// Evicts `key` from compile-time checked query `Name` in `db`.
+#graft.monomorph
+pub fn[Inputs : NamedTuple, Queries : NamedTuple, Name : Label] evict_query(
+  db : QueryDb[Inputs, Queries],
+  key : DbQueryKey[Queries, Name],
+) -> Bool raise @cambium.CambiumError {
+  let queries : Queries = db.queries()
+  let tbl = @tuple.field_get[Queries, Name](queries)
+  tbl.evict(key)
+}
+
+///|
+/// Runs two-phase garbage collection across all tables in `db`.
+pub fn[Inputs, Queries] sweep_all(
+  db : QueryDb[Inputs, Queries],
+  min_revision? : @cambium.Revision,
+) -> @cambium.SweepStats raise @cambium.CambiumError {
+  db.rt.sweep(min_revision?)
+}
+
+///|
+/// Sums live entries across every `@cambium.Input` table in `inputs` statically
+/// via `All[Inputs, InputTable]` and `#inline match`.
+#graft.monomorph
+pub fn[Inputs : NamedTuple] total_live_inputs(
+  inputs : Inputs,
+) -> Int32 where All[Inputs, InputTable] {
+  #inline match Inputs {
+    #() => 0
+    #(K : V, ..Rest) => {
+      let (tbl, rest) = @tuple.split_head(inputs)
+      InputTable::live_entry_count(tbl) + total_live_inputs[Rest](rest)
+    }
+  }
+}
+
+///|
+/// Sums cached entries across every `@cambium.Memo` table in `queries` statically
+/// via `All[Queries, QueryTable]` and `#inline match`.
+#graft.monomorph
+pub fn[Queries : NamedTuple] total_cached_memos(
+  queries : Queries,
+) -> Int32 where All[Queries, QueryTable] {
+  #inline match Queries {
+    #() => 0
+    #(K : V, ..Rest) => {
+      let (tbl, rest) = @tuple.split_head(queries)
+      QueryTable::cached_entry_count(tbl) + total_cached_memos[Rest](rest)
+    }
+  }
+}
+
+///|
+/// Sums total tracked slots (live + tombstones) across every `@cambium.Input`
+/// table in `inputs` statically via `All[Inputs, InputTable]`.
+#graft.monomorph
+pub fn[Inputs : NamedTuple] total_input_slots(
+  inputs : Inputs,
+) -> Int32 where All[Inputs, InputTable] {
+  #inline match Inputs {
+    #() => 0
+    #(K : V, ..Rest) => {
+      let (tbl, rest) = @tuple.split_head(inputs)
+      InputTable::slot_count(tbl) + total_input_slots[Rest](rest)
+    }
+  }
+}
+
+///|
+/// Clears every `@cambium.Input` table in `inputs` statically via `All[Inputs, InputTable]`.
+#graft.monomorph
+pub fn[Inputs : NamedTuple] clear_input_row(
+  inputs : Inputs,
+) -> Unit raise @cambium.CambiumError where All[Inputs, InputTable] {
+  #inline match Inputs {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (tbl, rest) = @tuple.split_head(inputs)
+      InputTable::clear_entries(tbl)
+      clear_input_row[Rest](rest)
+    }
+  }
+}
+
+///|
+/// Clears every input table in `db`.
+#graft.monomorph
+pub fn[Inputs : NamedTuple, Queries : NamedTuple] clear_all_inputs(
+  db : QueryDb[Inputs, Queries],
+) -> Unit raise @cambium.CambiumError where All[Inputs, InputTable] {
+  let inputs : Inputs = db.inputs()
+  clear_input_row[Inputs](inputs)
+}
+
+///|
+/// Clears every `@cambium.Memo` table in `queries` statically via `All[Queries, QueryTable]`.
+#graft.monomorph
+pub fn[Queries : NamedTuple] clear_query_row(
+  queries : Queries,
+) -> Unit raise @cambium.CambiumError where All[Queries, QueryTable] {
+  #inline match Queries {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (tbl, rest) = @tuple.split_head(queries)
+      QueryTable::clear_cached(tbl)
+      clear_query_row[Rest](rest)
+    }
+  }
+}
+
+///|
+/// Clears every query table in `db` while preserving base inputs.
+#graft.monomorph
+pub fn[Inputs : NamedTuple, Queries : NamedTuple] clear_all_queries(
+  db : QueryDb[Inputs, Queries],
+) -> Unit raise @cambium.CambiumError where All[Queries, QueryTable] {
+  let queries : Queries = db.queries()
+  clear_query_row[Queries](queries)
+}
+
+///|
+/// Projects `@cambium.Stats` into a Graft `NamedTuple` row.
+#graft.monomorph
+pub fn[Inputs, Queries] stats_row(db : QueryDb[Inputs, Queries]) -> #(
+  recomputations : Int32,
+  cache_hits : Int32,
+  durability_skips : Int32,
+  deep_verifications : Int32,
+  early_cutoffs : Int32,
+  input_changes : Int32,
+  cancellations : Int32,
+  cycle_recoveries : Int32,
+  fixpoint_iterations : Int32,
+  sweeps : Int32,
+) {
+  let s = db.runtime().stats()
+  #(
+    recomputations = s.recomputations,
+    cache_hits = s.cache_hits,
+    durability_skips = s.durability_skips,
+    deep_verifications = s.deep_verifications,
+    early_cutoffs = s.early_cutoffs,
+    input_changes = s.input_changes,
+    cancellations = s.cancellations,
+    cycle_recoveries = s.cycle_recoveries,
+    fixpoint_iterations = s.fixpoint_iterations,
+    sweeps = s.sweeps,
+  )
+}
+
+///|
+/// Narrows `db`'s `Inputs` row to the compile-time subset of labels `Ks` using
+/// `@tuple.Pick`, sharing the underlying `Runtime` and table handles with zero
+/// copying.
+#graft.monomorph
+pub fn[Inputs : NamedTuple, Queries : NamedTuple, Ks : Tuple] pick_inputs(
+  db : QueryDb[Inputs, Queries],
+) -> QueryDb[@tuple.Pick[Inputs, Ks], Queries] {
+  let inputs : Inputs = db.inputs()
+  let queries : Queries = db.queries()
+  QueryDb::new(db.runtime(), @tuple.pick[Inputs, Ks](inputs), queries)
+}
+
+///|
+/// Narrows `db`'s `Queries` row to the compile-time subset of labels `Ks` using
+/// `@tuple.Pick`, sharing the underlying `Runtime` and table handles with zero
+/// copying.
+#graft.monomorph
+pub fn[Inputs : NamedTuple, Queries : NamedTuple, Ks : Tuple] pick_queries(
+  db : QueryDb[Inputs, Queries],
+) -> QueryDb[Inputs, @tuple.Pick[Queries, Ks]] {
+  let inputs : Inputs = db.inputs()
+  let queries : Queries = db.queries()
+  QueryDb::new(db.runtime(), inputs, @tuple.pick[Queries, Ks](queries))
+}
+
+///|
+/// Returns a structured `NamedTuple` summary row combining revision,
+/// compile-time table counts, live input entries, cached memo slots, and
+/// runtime `early_cutoffs` / `recomputations`.
+#graft.monomorph
+pub fn[Inputs : NamedTuple, Queries : NamedTuple] db_summary(
+  db : QueryDb[Inputs, Queries],
+) -> #(
+  revision : Int64,
+  input_tables : Int,
+  query_tables : Int,
+  live_inputs : Int32,
+  cached_memos : Int32,
+  recomputations : Int32,
+  early_cutoffs : Int32,
+) where All[Inputs, InputTable], All[Queries, QueryTable] {
+  let inputs : Inputs = db.inputs()
+  let queries : Queries = db.queries()
+  #(
+    revision = db.runtime().revision().as_int64(),
+    input_tables = @tuple.size_of[Inputs](),
+    query_tables = @tuple.size_of[Queries](),
+    live_inputs = total_live_inputs[Inputs](inputs),
+    cached_memos = total_cached_memos[Queries](queries),
+    recomputations = db.runtime().stats().recomputations,
+    early_cutoffs = db.runtime().stats().early_cutoffs,
+  )
+}

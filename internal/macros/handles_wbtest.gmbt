@@ -1,0 +1,212 @@
+///|
+fn decl_out_debug(out : @elab.DeclOut) -> String {
+  match out {
+    Items(items~, ..) | Replace(items) => items.render_debug()
+  }
+}
+
+///|
+fn mk_const_site(
+  name : String,
+  const_name : String,
+  raw_body : String,
+) -> @elab.DeclSite {
+  @elab.DeclSite::ConstExpr(
+    macro_alias="cambium_gen",
+    name~,
+    const_name~,
+    is_pub=false,
+    delim="brace",
+    args=[],
+    raw_body~,
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+fn mk_struct_attr_site(
+  name : String,
+  item_name : String,
+  fields : Array[(String, @elab.Ty)],
+) -> @elab.DeclSite {
+  let fvs : Array[@elab.FieldView] = []
+  for pair in fields {
+    fvs.push(
+      {
+        name: pair.0,
+        ty: pair.1,
+        mutable: false,
+        vis: Default,
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+    )
+  }
+  let sv : @elab.StructView = {
+    name: item_name,
+    pkg: "graft-contrib/cambium",
+    vis: Private,
+    type_params: [],
+    fields: fvs,
+    attrs: [],
+    doc: "",
+    span: @elab.Span::empty(),
+  }
+  @elab.DeclSite::Attr(
+    macro_alias="cambium_gen",
+    name~,
+    target=Struct(sv),
+    args=@elab.Syntax::empty(),
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+fn run_decl_err(f : () -> @elab.DeclOut raise @elab.ElabFail) -> String? {
+  try {
+    let _ = f()
+    None
+  } catch {
+    @elab.ElabFail::Failed(diag) => Some(diag.message)
+    _ => Some("non-failed elab error")
+  }
+}
+
+///|
+test "table_handle generates handle struct, raw accessor, and rejects invalid binding" {
+  let ctx = @elab.DeclCtx::mock(pkg_name="graft-contrib/cambium")
+  let ok = elab_table_handle(
+    ctx,
+    mk_const_site(
+      "table_handle",
+      "EntityId",
+      "doc = \"Tracked entity handle.\"; raw_doc = \"Zero-based entity index.\";",
+    ),
+  )
+  let code = decl_out_debug(ok)
+  assert_true(code.contains("struct EntityId"))
+  assert_true(code.contains("pub fn EntityId::raw(self : EntityId) -> Int32"))
+  assert_true(code.contains("/// Tracked entity handle."))
+  assert_true(code.contains("/// Zero-based entity index."))
+
+  let bad = run_decl_err(
+    () => { elab_table_handle(ctx, mk_const_site("table_handle", "", "")) },
+  )
+  assert_true(bad is Some(msg) && msg.contains("table_handle!"))
+}
+
+///|
+test "revision_stamp generates Revision with as_int64, saturating_sub, and Show" {
+  let ctx = @elab.DeclCtx::mock(pkg_name="graft-contrib/cambium")
+  let ok = elab_revision_stamp(
+    ctx,
+    mk_const_site("revision_stamp", "Revision", "prefix = \"R\"; floor = 1;"),
+  )
+  let code = decl_out_debug(ok)
+  assert_true(code.contains("pub fn Revision::as_int64"))
+  assert_true(code.contains("pub fn Revision::saturating_sub"))
+  assert_true(code.contains("pub impl Show for Revision"))
+
+  let bad_floor = run_decl_err(
+    () => {
+      elab_revision_stamp(
+        ctx,
+        mk_const_site("revision_stamp", "Revision", "floor = 0;"),
+      )
+    },
+  )
+  assert_true(bad_floor is Some(_))
+}
+
+///|
+test "durability_lattice generates ordered enum, rank, min, max, Show and rejects duplicates" {
+  let ctx = @elab.DeclCtx::mock(pkg_name="graft-contrib/cambium")
+  let ok = elab_durability_lattice(
+    ctx,
+    mk_const_site("durability_lattice", "Durability", "Low, Medium, High"),
+  )
+  let code = decl_out_debug(ok)
+  assert_true(code.contains("pub(all) enum Durability"))
+  assert_true(code.contains("Low => 0"))
+  assert_true(code.contains("Medium => 1"))
+  assert_true(code.contains("High => 2"))
+  assert_true(code.contains("pub fn Durability::min"))
+  assert_true(code.contains("pub fn Durability::max"))
+
+  let dup = run_decl_err(
+    () => {
+      elab_durability_lattice(
+        ctx,
+        mk_const_site("durability_lattice", "Durability", "Low, Low"),
+      )
+    },
+  )
+  assert_true(dup is Some(msg) && msg.contains("duplicate tier"))
+
+  let empty = run_decl_err(
+    () => {
+      elab_durability_lattice(
+        ctx,
+        mk_const_site("durability_lattice", "Durability", ""),
+      )
+    },
+  )
+  assert_true(empty is Some(_))
+}
+
+///|
+test "stats_counters generates Stats, Stats::zero, and RuntimeCounters" {
+  let ctx = @elab.DeclCtx::mock(pkg_name="graft-contrib/cambium")
+  let ok = elab_stats_counters(
+    ctx,
+    mk_const_site(
+      "stats_counters",
+      "Stats",
+      "recomputations, cache_hits, sweeps",
+    ),
+  )
+  let code = decl_out_debug(ok)
+  assert_true(code.contains("pub(all) struct Stats"))
+  assert_true(code.contains("pub fn Stats::zero() -> Stats"))
+  assert_true(code.contains("priv struct RuntimeCounters"))
+  assert_true(code.contains("fn RuntimeCounters::snapshot"))
+  assert_true(code.contains("fn RuntimeCounters::reset"))
+
+  let bad_dup = run_decl_err(
+    () => {
+      elab_stats_counters(
+        ctx,
+        mk_const_site("stats_counters", "Stats", "sweeps, sweeps"),
+      )
+    },
+  )
+  assert_true(bad_dup is Some(_))
+}
+
+///|
+test "packed_dep_id generates key, from_key, and dot_node and rejects bad arity" {
+  let ctx = @elab.DeclCtx::mock(pkg_name="graft-contrib/cambium")
+  let ok = elab_packed_dep_id(
+    ctx,
+    mk_struct_attr_site(
+      "packed_dep_id",
+      "DepId",
+      [("table_id", Prim(Int)), ("slot_idx", Prim(Int))],
+    ),
+  )
+  let code = decl_out_debug(ok)
+  assert_true(code.contains("fn DepId::key(self : DepId) -> UInt64"))
+  assert_true(code.contains("fn DepId::from_key(packed : UInt64) -> DepId"))
+  assert_true(code.contains("fn DepId::dot_node(self : DepId) -> String"))
+
+  let bad = run_decl_err(
+    () => {
+      elab_packed_dep_id(
+        ctx,
+        mk_struct_attr_site("packed_dep_id", "DepId", [("only", Prim(Int))]),
+      )
+    },
+  )
+  assert_true(bad is Some(_))
+}

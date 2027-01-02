@@ -1,0 +1,441 @@
+///|
+/// Per-slot side-channel diagnostic/output collector attached to a `Runtime`.
+///
+/// - Pushes are **staged** on the active executing frame and discarded
+///   on errors, cancellation, or unconverged fixpoint iterations.
+/// - Change tracking is **slot-scoped**: calling `accumulated(memo, key)` only
+///   depends on slots inside `memo`'s transitive dependency DAG, preventing
+///   cross-file false invalidations while propagating `memo`'s durability.
+/// - Automatically cleans up entries and scope mappings when target slots are
+///   evicted via `sweep()` or LRU.
+struct Accumulator[T] {
+  rt : Runtime
+  table_id : Int32
+  name : String
+  entries : Map[UInt64, Array[T]]
+  slot_changed_at : Map[UInt64, Int64]
+  staging : Map[UInt64, Array[T]]
+  scope_to_idx : Map[UInt64, Int32]
+  idx_to_scope : Map[Int32, DepId]
+  mut next_scope_idx : Int32
+}
+
+///|
+/// Creates a new `Accumulator` attached to this `Runtime`.
+pub fn[T] Runtime::new_accumulator(
+  self : Runtime,
+  name~ : String = "accumulator",
+) -> Accumulator[T] {
+  let table_id = self.register_table(noop_table_ops())
+  let acc : Accumulator[T] = {
+    rt: self,
+    table_id,
+    name,
+    entries: Map([]),
+    slot_changed_at: Map([]),
+    staging: Map([]),
+    scope_to_idx: Map([]),
+    idx_to_scope: Map([]),
+    next_scope_idx: 0,
+  }
+  self.add_evict_listener(
+    dep_id => {
+      let sk = dep_id.key()
+      let mut dropped = false
+      if acc.entries.contains(sk) {
+        acc.entries.remove(sk)
+        dropped = true
+      }
+      acc.slot_changed_at.remove(sk)
+      match acc.scope_to_idx.get(sk) {
+        Some(scope_idx) => {
+          acc.scope_to_idx.remove(sk)
+          acc.idx_to_scope.remove(scope_idx)
+          dropped = true
+        }
+        None => ()
+      }
+      if dropped || !acc.scope_to_idx.is_empty() {
+        let _ = self.bump_for_eviction()
+      }
+    },
+  )
+  self.set_table_ops(
+    table_id,
+    {
+      verify: idx => {
+        given _rt : Runtime = self
+        match acc.idx_to_scope.get(idx) {
+          None => rt_revision()
+          Some(target_id) => {
+            if !rt_dep_exists(target_id) {
+              return rt_revision()
+            }
+            let _ = rt_verify_dep(target_id)
+            if !rt_dep_exists(target_id) {
+              return rt_revision()
+            }
+            acc.max_changed_in_dag(target_id)
+          }
+        }
+      },
+      durability: idx => {
+        given _rt : Runtime = self
+        match acc.idx_to_scope.get(idx) {
+          None => Durability::Low
+          Some(target_id) =>
+            if rt_dep_exists(target_id) {
+              rt_dep_durability(target_id)
+            } else {
+              Durability::Low
+            }
+        }
+      },
+      walk_deps: (idx, visit, seen) => {
+        given _rt : Runtime = self
+        match acc.idx_to_scope.get(idx) {
+          Some(target_id) => {
+            let tk = target_id.key()
+            if !seen.contains(tk) {
+              seen[tk] = true
+              visit(target_id)
+              rt_walk_dep_transitive(target_id, visit, seen)
+            }
+          }
+          None => ()
+        }
+      },
+      label: idx => "\{acc.name}@scope#\{idx}",
+      changed_at: idx => {
+        given _rt : Runtime = self
+        match acc.idx_to_scope.get(idx) {
+          None => rt_revision()
+          Some(target_id) =>
+            if rt_dep_exists(target_id) {
+              acc.max_changed_in_dag(target_id)
+            } else {
+              rt_revision()
+            }
+        }
+      },
+      deps_changed_at: _ => 1L,
+      invalidate_verified_at: _ => (),
+      exists: idx => acc.idx_to_scope.contains(idx),
+      mark_live: (_cutoff, _live) => (),
+      sweep: (_cutoff, _live) => #(memos = 0, inputs = 0, entities = 0),
+      clear_cache: () => {
+        acc.entries.clear()
+        acc.slot_changed_at.clear()
+        acc.staging.clear()
+        acc.scope_to_idx.clear()
+        acc.idx_to_scope.clear()
+      },
+      audit: () => {
+        let issues : Array[String] = []
+        if !acc.staging.is_empty() {
+          issues.push(
+            "accumulator '\{acc.name}' staging non-empty outside query (\{acc.staging.length()})",
+          )
+        }
+        if acc.scope_to_idx.length() != acc.idx_to_scope.length() {
+          issues.push("accumulator '\{acc.name}' scope_to_idx != idx_to_scope")
+        }
+        issues
+      },
+      collect_dot: out => {
+        let esc_name = dot_escape(acc.name)
+        for idx, target_id in acc.idx_to_scope {
+          let node_id = DepId::{
+            table_id: acc.table_id,
+            slot_idx: idx,
+          }.dot_node()
+          out.write_string(
+            "  \"\{node_id}\" [shape=diamond, label=\"\{esc_name}@scope#\{idx}\"];\n",
+          )
+          out.write_string(
+            "  \"\{node_id}\" -> \"\{target_id.dot_node()}\" [style=dotted];\n",
+          )
+        }
+      },
+      collect_snapshot: out => {
+        given _rt : Runtime = self
+        for idx, target_id in acc.idx_to_scope {
+          let dep_lbl = if rt_dep_exists(target_id) {
+            [self.dep_label(target_id)]
+          } else {
+            []
+          }
+          let ch = if rt_dep_exists(target_id) {
+            acc.max_changed_in_dag(target_id)
+          } else {
+            self.revision
+          }
+          let dur = if rt_dep_exists(target_id) {
+            rt_dep_durability(target_id)
+          } else {
+            Durability::Low
+          }
+          out.push(
+            {
+              kind: SnapshotNodeKind::Accumulator,
+              table: acc.name,
+              label: "\{acc.name}@scope#\{idx}",
+              changed_at: Revision::from_raw(ch),
+              verified_at: Revision::from_raw(self.revision),
+              durability: dur,
+              live: rt_dep_exists(target_id),
+              deps: dep_lbl,
+            },
+          )
+        }
+      },
+    },
+  )
+  acc
+}
+
+///|
+fn[T] Accumulator::max_changed_in_dag(
+  self : Accumulator[T],
+  root_id : DepId,
+) -> Int64 {
+  given _rt : Runtime = self.rt
+  let seen : Map[UInt64, Bool] = Map([])
+  let mut max_rev = 1L
+  let mut any_missing = false
+  let visit = (id : DepId) => {
+    if !rt_dep_exists(id) {
+      any_missing = true
+    } else {
+      let deps_ch = rt_dep_deps_changed_at(id)
+      if deps_ch > max_rev {
+        max_rev = deps_ch
+      }
+    }
+    match self.slot_changed_at.get(id.key()) {
+      Some(r) => if r > max_rev { max_rev = r }
+      None => ()
+    }
+  }
+  seen[root_id.key()] = true
+  visit(root_id)
+  rt_walk_dep_transitive(root_id, visit, seen)
+  if any_missing { rt_revision() } else { max_rev }
+}
+
+///|
+fn[T] Accumulator::ensure_scope(
+  self : Accumulator[T],
+  target_id : DepId,
+) -> Int32 {
+  let key = target_id.key()
+  match self.scope_to_idx.get(key) {
+    Some(idx) => idx
+    None => {
+      let idx = self.next_scope_idx
+      self.next_scope_idx += 1
+      self.scope_to_idx[key] = idx
+      self.idx_to_scope[idx] = target_id
+      idx
+    }
+  }
+}
+
+///|
+fn[T : Eq] Accumulator::make_frame_hooks(
+  self : Accumulator[T],
+  slot_id : DepId,
+) -> (() -> Unit, () -> Unit) {
+  let sk = slot_id.key()
+  let commit = () => {
+    given _rt : Runtime = self.rt
+    let rev = rt_revision()
+    let staged = match self.staging.get(sk) {
+      Some(arr) => {
+        self.staging.remove(sk)
+        arr
+      }
+      None => []
+    }
+    let prev = self.entries.get(sk).unwrap_or([])
+    if prev != staged {
+      if staged.is_empty() {
+        self.entries.remove(sk)
+      } else {
+        self.entries[sk] = staged
+      }
+      self.slot_changed_at[sk] = rev
+    }
+  }
+  let rollback = () => self.staging.remove(sk)
+  (commit, rollback)
+}
+
+///|
+/// Pushes a value onto the currently executing `Memo` query's staging buffer.
+///
+/// Values become visible only if the executing query completes without error,
+/// cancellation, or fixpoint restart.
+pub fn[T : Eq] Accumulator::push(self : Accumulator[T], value : T) -> Unit {
+  given _rt : Runtime = self.rt
+  match rt_top_executing_frame() {
+    None => ()
+    Some(frame) => {
+      let sk = frame.id.key()
+      match self.staging.get(sk) {
+        Some(buf) => buf.push(value)
+        None => {
+          self.staging[sk] = [value]
+        }
+      }
+      if !frame_has_acc_hook(frame, self.table_id) {
+        frame_set_acc_hook(
+          frame,
+          self.table_id,
+          self.make_frame_hooks(frame.id),
+        )
+        let slot_id = frame.id
+        self.rt.register_acc_reset_hook(
+          slot_id,
+          self.table_id,
+          () => { self.make_frame_hooks(slot_id) },
+        )
+      }
+    }
+  }
+}
+
+///|
+/// Pushes every item in `items` onto the active query's staging buffer.
+pub fn[T : Eq] Accumulator::push_all(
+  self : Accumulator[T],
+  items : ArrayView[T],
+) -> Unit {
+  for item in items {
+    self.push(item)
+  }
+}
+
+///|
+fn[T] Accumulator::append_slot_items(
+  self : Accumulator[T],
+  slot_key : UInt64,
+  out : Array[T],
+) -> Unit {
+  let items_opt = match self.staging.get(slot_key) {
+    Some(staged) => Some(staged)
+    None => self.entries.get(slot_key)
+  }
+  match items_opt {
+    Some(items) => {
+      for item in items {
+        out.push(item)
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+/// Collects all values accumulated while evaluating `memo.get(key)` and all of
+/// its transitive dependencies, deduplicating diamond DAG paths.
+///
+/// Registers a slot-scoped dependency on `memo`'s transitive DAG propagating
+/// `memo`'s durability so unrelated queries pushing to this accumulator or
+/// return-value changes that emit identical diagnostics do not falsely
+/// invalidate the caller.
+pub fn[K : Eq + Hash, V, T] Accumulator::accumulated(
+  self : Accumulator[T],
+  memo : Memo[K, V],
+  key : K,
+) -> Array[T] raise CambiumError {
+  given _rt : Runtime = self.rt
+  // Defer LRU evictions until transitive diagnostic collection finishes so
+  // bounded-capacity memos cannot evict freshly evaluated children before read.
+  self.rt.begin_defer_lru()
+  defer self.rt.end_defer_lru()
+  let mut is_fallback = memo.ensure_verified(key)
+  let mut out : Array[T] = []
+  let mut missing_dep = false
+  let visited_ids : Array[DepId] = []
+  memo.walk_dep_ids(
+    key,
+    dep_id => {
+      visited_ids.push(dep_id)
+      if !rt_dep_exists(dep_id) {
+        missing_dep = true
+      }
+      self.append_slot_items(dep_id.key(), out)
+    },
+  )
+  if missing_dep {
+    // Invalidate `verified_at` across all reachable ancestors so intermediate
+    // memos cannot short-circuit past an evicted descendant.
+    for dep_id in visited_ids {
+      rt_invalidate_verified_at(dep_id)
+    }
+    if memo.force_reverify(key) {
+      is_fallback = true
+    }
+    out = []
+    memo.walk_dep_ids(
+      key,
+      dep_id => { self.append_slot_items(dep_id.key(), out) },
+    )
+  }
+  if rt_in_query() && self.rt.untracked_depth == 0 {
+    if is_fallback && rt_in_cycle() {
+      self.rt.mark_top_frame_fixpoint_tainted()
+    }
+    match memo.slot_dep_id(key) {
+      Some(target_id) => {
+        let scope_idx = self.ensure_scope(target_id)
+        let dep_id : DepId = { table_id: self.table_id, slot_idx: scope_idx, }
+        let dur : Durability = if is_fallback || !rt_dep_exists(target_id) {
+          Durability::Low
+        } else {
+          rt_dep_durability(target_id)
+        }
+        rt_record_dep(dep_id, dur)
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+///|
+/// Collects only the values pushed directly by `memo.get(key)` (non-transitive).
+pub fn[K : Eq + Hash, V, T] Accumulator::accumulated_direct(
+  self : Accumulator[T],
+  memo : Memo[K, V],
+  key : K,
+) -> Array[T] raise CambiumError {
+  given _rt : Runtime = self.rt
+  let is_fallback = memo.ensure_verified(key)
+  let out : Array[T] = []
+  let target_opt = memo.slot_dep_id(key)
+  match target_opt {
+    Some(target_id) => self.append_slot_items(target_id.key(), out)
+    None => ()
+  }
+  if rt_in_query() && self.rt.untracked_depth == 0 {
+    if is_fallback && rt_in_cycle() {
+      self.rt.mark_top_frame_fixpoint_tainted()
+    }
+    match target_opt {
+      Some(target_id) => {
+        let scope_idx = self.ensure_scope(target_id)
+        let dep_id : DepId = { table_id: self.table_id, slot_idx: scope_idx, }
+        let dur : Durability = if is_fallback || !rt_dep_exists(target_id) {
+          Durability::Low
+        } else {
+          rt_dep_durability(target_id)
+        }
+        rt_record_dep(dep_id, dur)
+      }
+      None => ()
+    }
+  }
+  out
+}

@@ -1,0 +1,569 @@
+///|
+fn fail_elab(
+  msg : String,
+  span~ : @elab.Span = @elab.Span::empty(),
+  note? : String,
+  suggestion? : (String, String),
+) -> @elab.ElabFail {
+  let mut diag = @elab.Diag::error(msg, span~)
+  if note is Some(n) {
+    diag = diag.with_note(n)
+  }
+  if suggestion is Some((smsg, repl)) {
+    diag = diag.with_suggestion(
+      {
+        message: smsg,
+        replacement: repl,
+        span,
+        applicability: @elab.SuggestionApplicability::HasPlaceholders,
+      },
+    )
+  }
+  @elab.ElabFail::Failed(diag)
+}
+
+///|
+fn raw_id(name : String) -> @elab.Ident {
+  @elab.Ident::raw(name)
+}
+
+///|
+fn doc_item(doc : String, body : @elab.Quote) -> @elab.Quote {
+  @graft.quote! { $(@elab.Quote::doc(doc))$body }
+}
+
+///|
+fn parse_kv_semicolon(raw : String) -> Map[String, String] {
+  let out : Map[String, String] = Map([])
+  for part in raw.split(";") {
+    let entry = part.to_owned().trim().to_owned()
+    if entry.is_empty() {
+      continue
+    }
+    match entry.find("=") {
+      Some(idx) => {
+        let k = entry.clamped_view(
+          start=0,
+          end=idx,
+        ).to_owned().trim().to_owned()
+        let v_raw = entry.clamped_view(
+          start=idx + 1,
+          end=entry.length(),
+        ).to_owned().trim().to_owned()
+        let v = match @elab.unescape_string_lit(v_raw) {
+          Some(unquoted) => unquoted
+          None => v_raw
+        }
+        if !k.is_empty() {
+          out[k] = v
+        }
+      }
+      None => out[entry] = "true"
+    }
+  }
+  out
+}
+
+///|
+fn is_valid_ident(name : String) -> Bool {
+  if name.is_empty() {
+    return false
+  }
+  for i in 0..<name.length() {
+    let cu = name.code_unit_at(i).to_int()
+    let is_alpha = (cu >= 0x41 && cu <= 0x5A) ||
+      (cu >= 0x61 && cu <= 0x7A) ||
+      cu == 0x5F
+    let is_digit = cu >= 0x30 && cu <= 0x39
+    if i == 0 {
+      if !is_alpha {
+        return false
+      }
+    } else if !is_alpha && !is_digit {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn is_pascal_ident(name : String) -> Bool {
+  if !is_valid_ident(name) {
+    return false
+  }
+  let cu = name.code_unit_at(0).to_int()
+  cu >= 0x41 && cu <= 0x5A
+}
+
+///|
+fn is_int32_ty(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(Int) => true
+    Named({ pkg: "", name: "Int32" | "Int", }, []) => true
+    _ => false
+  }
+}
+
+///|
+/// Generates a table-scoped dense `Int32` handle struct (`EntityId`, `InternId`)
+/// with `#derive(Debug, Eq, Hash, Compare)`, preserved `///` docstrings, public
+/// `raw()` accessor, and package-internal constructors/validators.
+///
+/// Usage:
+/// `const EntityId = @cambium_gen.table_handle! { doc = "..."; raw_doc = "..."; }`
+#graft.decl_elab("table_handle")
+pub fn elab_table_handle(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (const_name, raw_body, span) = match site {
+    ConstExpr(const_name~, raw_body~, span~, ..) => (const_name, raw_body, span)
+    _ =>
+      raise fail_elab(
+        "@cambium_gen.table_handle! must be bound via `const HandleName = @cambium_gen.table_handle! { ... }`",
+        suggestion=(
+          "bind to a PascalCase type name",
+          "const EntityId = @cambium_gen.table_handle! { doc = \"Stable compact handle.\"; }",
+        ),
+      )
+  }
+  let name = const_name.trim().to_owned()
+  if !is_pascal_ident(name) {
+    raise fail_elab(
+      "@cambium_gen.table_handle! must be bound via `const HandleName = @cambium_gen.table_handle! { ... }`",
+      span~,
+      suggestion=(
+        "bind to a PascalCase type name",
+        "const EntityId = @cambium_gen.table_handle! { doc = \"Stable compact handle.\"; }",
+      ),
+    )
+  }
+  let kv = parse_kv_semicolon(raw_body)
+  let type_doc = kv.get("doc").unwrap_or(
+    "Compact table-scoped handle `\{name}`.",
+  )
+  let raw_doc = kv.get("raw_doc").unwrap_or(
+    "Returns the raw zero-based index of this `\{name}`.",
+  )
+  let name_id = raw_id(name)
+  let items : Array[@elab.Quote] = [
+    doc_item(
+      type_doc,
+      @graft.quote! {
+        #derive(Debug, Eq, Hash, Compare)
+        struct $name_id {
+          table_id : Int32
+          raw : Int32
+        }
+      },
+    ),
+    doc_item(
+      raw_doc,
+      @graft.quote! {
+        pub fn $name_id::raw(self : $name_id) -> Int32 {
+          self.raw
+        }
+      },
+    ),
+    @graft.quote! {
+      fn $name_id::new(table_id : Int32, raw : Int32) -> $name_id {
+        { table_id, raw, }
+      }
+    },
+    @graft.quote! {
+      fn $name_id::belongs_to(self : $name_id, table_id : Int32) -> Bool {
+        self.table_id == table_id
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="table_handle(\{name})",
+  )
+}
+
+///|
+/// Generates a monotonic `Int64` revision stamp (`Revision`) with `#derive(Debug, Eq, Hash, Compare)`,
+/// `as_int64()`, saturating subtraction clamped at `floor`, and `Show`.
+///
+/// Usage:
+/// `const Revision = @cambium_gen.revision_stamp! { prefix = "R"; floor = 1; }`
+#graft.decl_elab("revision_stamp")
+pub fn elab_revision_stamp(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (const_name, raw_body, span) = match site {
+    ConstExpr(const_name~, raw_body~, span~, ..) => (const_name, raw_body, span)
+    _ =>
+      raise fail_elab(
+        "@cambium_gen.revision_stamp! must be bound via `const Revision = @cambium_gen.revision_stamp! { ... }`",
+      )
+  }
+  let name = const_name.trim().to_owned()
+  if !is_pascal_ident(name) {
+    raise fail_elab(
+      "@cambium_gen.revision_stamp! must be bound via `const Revision = @cambium_gen.revision_stamp! { ... }`",
+      span~,
+    )
+  }
+  let kv = parse_kv_semicolon(raw_body)
+  let prefix = kv.get("prefix").unwrap_or("R")
+  let floor_str = kv.get("floor").unwrap_or("1")
+  guard @elab.parse_positive_int(floor_str) is Some(floor_val) else {
+    raise fail_elab(
+      "@cambium_gen.revision_stamp! invalid floor '\{floor_str}' (expected positive integer)",
+      span~,
+    )
+  }
+  let floor64 = floor_val.to_int64()
+  let type_doc = kv.get("doc").unwrap_or(
+    "Monotonically increasing revision stamp owned by a `Runtime`.",
+  )
+  let floor_lit = @elab.Lit::int64(floor64)
+  let name_id = raw_id(name)
+  let prefix_lit = @elab.Lit::str(prefix)
+  let items : Array[@elab.Quote] = [
+    doc_item(
+      type_doc,
+      @graft.quote! {
+        #derive(Debug, Eq, Hash, Compare)
+        struct $name_id {
+          raw : Int64
+        }
+      },
+    ),
+    @graft.quote! {
+      fn $name_id::from_raw(raw : Int64) -> $name_id {
+        { raw, }
+      }
+    },
+    doc_item(
+      "Returns the raw integer revision number (starts at `\{floor_val}`).",
+      @graft.quote! {
+        pub fn $name_id::as_int64(self : $name_id) -> Int64 {
+          self.raw
+        }
+      },
+    ),
+    doc_item(
+      "Subtracts `delta` revisions, saturating at the initial revision `\{prefix}\{floor_val}`.",
+      @graft.quote! {
+        pub fn $name_id::saturating_sub(self : $name_id, delta : Int64) -> $name_id {
+          if delta <= 0L {
+            self
+          } else {
+            let next = self.raw - delta
+            { raw: if next < $floor_lit { $floor_lit } else { next }, }
+          }
+        }
+      },
+    ),
+    @graft.quote! {
+      pub impl Show for $name_id with fn output(self : $name_id, logger : &Logger) -> Unit {
+        logger.write_string($prefix_lit)
+        logger.write_string(self.raw.to_string())
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="revision_stamp(\{name}, floor=\{floor_val})",
+  )
+}
+
+///|
+/// Generates an ordered durability lattice enum (`Durability`) with `#derive(Debug, Eq, Hash, Compare)`,
+/// coherent `rank()`, `min()`, `max()`, and `Show`.
+///
+/// Usage:
+/// `const Durability = @cambium_gen.durability_lattice! { Low, Medium, High }`
+#graft.decl_elab("durability_lattice")
+pub fn elab_durability_lattice(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (const_name, raw_body, span) = match site {
+    ConstExpr(const_name~, raw_body~, span~, ..) => (const_name, raw_body, span)
+    _ =>
+      raise fail_elab(
+        "@cambium_gen.durability_lattice! must be bound via `const Durability = @cambium_gen.durability_lattice! { Low, Medium, High }`",
+      )
+  }
+  let name = const_name.trim().to_owned()
+  if !is_pascal_ident(name) {
+    raise fail_elab(
+      "@cambium_gen.durability_lattice! must be bound via `const Durability = @cambium_gen.durability_lattice! { Low, Medium, High }`",
+      span~,
+    )
+  }
+  let raw_tiers = @elab.split_csv_args(raw_body)
+  if raw_tiers.is_empty() {
+    raise fail_elab(
+      "@cambium_gen.durability_lattice! requires at least one ordered durability tier (e.g. `Low, Medium, High`)",
+      span~,
+    )
+  }
+  let seen : Map[String, Bool] = Map([])
+  let tiers : Array[String] = []
+  for raw in raw_tiers {
+    let t = raw.trim().to_owned()
+    if !is_pascal_ident(t) {
+      raise fail_elab(
+        "@cambium_gen.durability_lattice! invalid tier name '\{t}' (expected PascalCase identifier)",
+        span~,
+      )
+    }
+    if seen.contains(t) {
+      raise fail_elab(
+        "@cambium_gen.durability_lattice! duplicate tier '\{t}'",
+        span~,
+      )
+    }
+    seen[t] = true
+    tiers.push(t)
+  }
+  let rank_docs : Array[String] = []
+  for i, t in tiers {
+    rank_docs.push("`\{t}=\{i}`")
+  }
+  let name_id = raw_id(name)
+  let tier_ids : Array[@elab.Ident] = []
+  let rank_arms : Array[@elab.Quote] = []
+  let show_arms : Array[@elab.Quote] = []
+  for i, t in tiers {
+    let tid = raw_id(t)
+    let tlit = @elab.Lit::str(t)
+    let idx_lit = @elab.Lit::int(i)
+    tier_ids.push(tid)
+    rank_arms.push(@graft.quote! { $tid => $idx_lit })
+    show_arms.push(@graft.quote! { $tid => logger.write_string($tlit) })
+  }
+  let items : Array[@elab.Quote] = [
+    doc_item(
+      "Expected rate of change for an input or derived query.\n\nQueries depending only on `High`-durability inputs skip deep verification\nentirely when only `Low` or `Medium` inputs change.",
+      @graft.quote! {
+        #derive(Debug, Eq, Hash, Compare)
+        pub(all) enum $name_id {
+          $*(tier_ids, "\n  ")
+        }
+      },
+    ),
+    doc_item(
+      "Numeric rank (\{rank_docs.join(", ")}).",
+      @graft.quote! {
+        pub fn $name_id::rank(self : $name_id) -> Int32 {
+          match self {
+            $*(rank_arms, "\n    ")
+          }
+        }
+      },
+    ),
+    doc_item(
+      "Returns the lower (more volatile) of two durabilities.",
+      @graft.quote! {
+        pub fn $name_id::min(self : $name_id, other : $name_id) -> $name_id {
+          if self.rank() <= other.rank() {
+            self
+          } else {
+            other
+          }
+        }
+      },
+    ),
+    doc_item(
+      "Returns the higher (more stable) of two durabilities.",
+      @graft.quote! {
+        pub fn $name_id::max(self : $name_id, other : $name_id) -> $name_id {
+          if self.rank() >= other.rank() {
+            self
+          } else {
+            other
+          }
+        }
+      },
+    ),
+    @graft.quote! {
+      pub impl Show for $name_id with fn output(self : $name_id, logger : &Logger) -> Unit {
+        match self {
+          $*(show_arms, "\n    ")
+        }
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="durability_lattice(\{name}: \{tiers.length()} tiers)",
+  )
+}
+
+///|
+/// Generates `pub(all) struct Stats` + `Stats::zero()` alongside the matching
+/// mutable `priv struct RuntimeCounters` (`new()`, `snapshot()`, `reset()`)
+/// from a single canonical counter list.
+#graft.decl_elab("stats_counters")
+pub fn elab_stats_counters(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (const_name, raw_body, span) = match site {
+    ConstExpr(const_name~, raw_body~, span~, ..) => (const_name, raw_body, span)
+    _ =>
+      raise fail_elab(
+        "@cambium_gen.stats_counters! must be bound via `const Stats = @cambium_gen.stats_counters! { c1, c2, ... }`",
+      )
+  }
+  let name = const_name.trim().to_owned()
+  if !is_pascal_ident(name) {
+    raise fail_elab(
+      "@cambium_gen.stats_counters! must be bound via `const Stats = @cambium_gen.stats_counters! { c1, c2, ... }`",
+      span~,
+    )
+  }
+  let raw_fields = @elab.split_csv_args(raw_body)
+  if raw_fields.is_empty() {
+    raise fail_elab(
+      "@cambium_gen.stats_counters! requires at least one counter name",
+      span~,
+    )
+  }
+  let seen : Map[String, Bool] = Map([])
+  let fields : Array[String] = []
+  for raw in raw_fields {
+    let f = raw.trim().to_owned()
+    if !is_valid_ident(f) {
+      raise fail_elab(
+        "@cambium_gen.stats_counters! invalid counter identifier '\{f}'",
+        span~,
+      )
+    }
+    if seen.contains(f) {
+      raise fail_elab(
+        "@cambium_gen.stats_counters! duplicate counter '\{f}'",
+        span~,
+      )
+    }
+    seen[f] = true
+    fields.push(f)
+  }
+  let name_id = raw_id(name)
+  let field_decls : Array[@elab.Quote] = []
+  let zero_inits : Array[@elab.Quote] = []
+  let mut_decls : Array[@elab.Quote] = []
+  let snap_inits : Array[@elab.Quote] = []
+  let reset_stmts : Array[@elab.Quote] = []
+  for f in fields {
+    let fid = raw_id(f)
+    field_decls.push(@graft.quote! { $fid : Int32 })
+    zero_inits.push(@graft.quote! { $fid: 0, })
+    mut_decls.push(@graft.quote! { mut $fid : Int32 })
+    snap_inits.push(@graft.quote! { $fid: self.$fid, })
+    reset_stmts.push(@graft.quote! { self.$fid = 0 })
+  }
+  let items : Array[@elab.Quote] = [
+    doc_item(
+      "Instrumentation counters exposed by `Runtime::stats()`.",
+      @graft.quote! {
+        #derive(Debug, Eq)
+        pub(all) struct $name_id {
+          $*(field_decls, "\n  ")
+        }
+      },
+    ),
+    doc_item(
+      "Returns zeroed statistics.",
+      @graft.quote! {
+        pub fn $name_id::zero() -> $name_id {
+          {
+            $*(zero_inits, "\n    ")
+          }
+        }
+      },
+    ),
+    doc_item(
+      "Mutable counter storage embedded inside `Runtime`.",
+      @graft.quote! {
+        priv struct RuntimeCounters {
+          $*(mut_decls, "\n  ")
+        }
+      },
+    ),
+    @graft.quote! {
+      fn RuntimeCounters::new() -> RuntimeCounters {
+        {
+          $*(zero_inits, "\n    ")
+        }
+      }
+    },
+    @graft.quote! {
+      fn RuntimeCounters::snapshot(self : RuntimeCounters) -> $name_id {
+        {
+          $*(snap_inits, "\n    ")
+        }
+      }
+    },
+    @graft.quote! {
+      fn RuntimeCounters::reset(self : RuntimeCounters) -> Unit {
+        $*(reset_stmts, "\n  ")
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="stats_counters(\{name}: \{fields.length()} counters)",
+  )
+}
+
+///|
+/// Attribute elaborator inspecting a 2-field `(Int32, Int32)` struct (`DepId`)
+/// via `DeclSite::Attr` and generating packed `UInt64` key encoding, unpacking,
+/// and DOT node formatting helpers.
+#graft.decl_elab("packed_dep_id")
+pub fn elab_packed_dep_id(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (sv, span) = match site {
+    Attr(target=Struct(sv), span~, ..) => (sv, span)
+    _ =>
+      raise fail_elab(
+        "#@cambium_gen.packed_dep_id must be attached to a 2-field Int32 struct",
+      )
+  }
+  let name = sv.name
+  let fields = sv.fields
+  if fields.length() != 2 ||
+    !is_int32_ty(fields[0].ty) ||
+    !is_int32_ty(fields[1].ty) {
+    raise fail_elab(
+      "#@cambium_gen.packed_dep_id on '\{name}' requires exactly two `Int32` fields",
+      span~,
+      note="found \{fields.length()} field(s)",
+    )
+  }
+  let name_id = raw_id(name)
+  let hi = raw_id(fields[0].name)
+  let lo = raw_id(fields[1].name)
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      fn $name_id::key(self : $name_id) -> UInt64 {
+        (self.$hi.reinterpret_as_uint().to_uint64() << 32) |
+        self.$lo.reinterpret_as_uint().to_uint64()
+      }
+    },
+    @graft.quote! {
+      fn $name_id::from_key(packed : UInt64) -> $name_id {
+        { $hi: (packed >> 32).to_int(), $lo: (packed & 0xFFFF_FFFFUL).to_int(), }
+      }
+    },
+    @graft.quote! {
+      fn $name_id::dot_node(self : $name_id) -> String {
+        "t" + self.$hi.to_string() + "_s" + self.$lo.to_string()
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="packed_dep_id(\{name})",
+  )
+}

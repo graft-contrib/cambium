@@ -1,0 +1,255 @@
+///|
+fn setup_bench_dag() -> #(
+  rt : @cambium.Runtime,
+  inp : @cambium.Input[Int32, Int32],
+  high_q : @cambium.Memo[Int32, Int32],
+  total : @cambium.Memo[Int32, Int32],
+) {
+  let rt = @cambium.Runtime::new()
+  let low : @cambium.Durability = .Low
+  let high : @cambium.Durability = .High
+  let inp : @cambium.Input[Int32, Int32] = rt.new_input(
+    name="cell",
+    durability=low,
+  )
+  let stdlib : @cambium.Input[Int32, Int32] = rt.new_input(
+    name="std",
+    durability=high,
+  )
+  for i in 0..<100 {
+    let _ = inp.set(i, i) catch {
+      _ => false
+    }
+  }
+  let _ = stdlib.set(0, 7) catch {
+    _ => false
+  }
+  let high_q = rt.new_memo(name="high_q", k => stdlib.get_or(k, 0) * 11)
+  let layer1 = rt.new_memo(name="l1", i => inp.get_or(i, 0) % 5)
+  let total = rt.new_memo(
+    name="total",
+    _ => {
+      let mut sum = high_q.get(0)
+      for i in 0..<100 {
+        sum += layer1.get(i)
+      }
+      sum
+    },
+  )
+  let _ = total.get(0) catch {
+    _ => 0
+  }
+  #(rt~, inp~, high_q~, total~)
+}
+
+///|
+fn bench_run(name : String, body : () -> Unit) using (
+  b : @bench.Bench,
+) -> Unit {
+  b.bench(name~, count=10U, body)
+}
+
+///|
+test "bench: same-revision cached read" {
+  let b : @bench.Bench = @bench.Bench()
+  given _b : @bench.Bench = b
+  let #(total~, ..) = setup_bench_dag()
+  bench_run(
+    "cambium_cached_read",
+    () => {
+      let v = total.get(0) catch {
+        _ => 0
+      }
+      b.keep(v)
+    },
+  )
+  assert_true(b.dump_summaries().contains("cambium_cached_read"))
+}
+
+///|
+test "bench: durability skip on high query after low edit" {
+  let b : @bench.Bench = @bench.Bench()
+  given _b : @bench.Bench = b
+  let #(inp~, high_q~, ..) = setup_bench_dag()
+  let mut tick = 0
+  bench_run(
+    "cambium_durability_skip",
+    () => {
+      tick += 1
+      let _ = inp.set(0, tick) catch {
+        _ => false
+      }
+      let v = high_q.get(0) catch {
+        _ => 0
+      }
+      b.keep(v)
+    },
+  )
+  assert_true(b.dump_summaries().contains("cambium_durability_skip"))
+}
+
+///|
+test "bench: early cutoff edit on 100-node DAG" {
+  let b : @bench.Bench = @bench.Bench()
+  given _b : @bench.Bench = b
+  let #(inp~, total~, ..) = setup_bench_dag()
+  let mut tick = 0
+  bench_run(
+    "cambium_early_cutoff",
+    () => {
+      tick += 1
+      let _ = inp.set(0, if tick % 2 == 0 { 0 } else { 5 }) catch {
+        _ => false
+      }
+      let v = total.get(0) catch {
+        _ => 0
+      }
+      b.keep(v)
+    },
+  )
+  assert_true(b.dump_summaries().contains("cambium_early_cutoff"))
+}
+
+///|
+test "bench: entity early cutoff across 100 tracked entities" {
+  let b : @bench.Bench = @bench.Bench()
+  given _b : @bench.Bench = b
+  let rt = @cambium.Runtime::new()
+  let inp : @cambium.Input[Int32, Int32] = rt.new_input(name="cell")
+  let entities : @cambium.EntityTable[Int32, Int32] = rt.new_entity_table(
+    name="ent",
+  )
+  for i in 0..<100 {
+    let _ = inp.set(i, i) catch {
+      _ => false
+    }
+  }
+  let producer = rt.new_memo(
+    name="prod",
+    _ => {
+      let ids : Array[@cambium.EntityId] = []
+      for i in 0..<100 {
+        ids.push(entities.create(i, inp.get_or(i, 0)))
+      }
+      ids
+    },
+  )
+  let consumer = rt.new_memo(
+    name="cons",
+    i => {
+      let ids = producer.get(())
+      entities.get(ids[i]).unwrap_or(0) * 3
+    },
+  )
+  for i in 0..<100 {
+    let _ = consumer.get(i) catch {
+      _ => 0
+    }
+  }
+  let mut tick = 0
+  bench_run(
+    "cambium_entity_early_cutoff",
+    () => {
+      tick += 1
+      let _ = inp.set(0, tick) catch {
+        _ => false
+      }
+      let mut s = 0
+      for i in 0..<100 {
+        s += consumer.get(i) catch {
+          _ => 0
+        }
+      }
+      b.keep(s)
+    },
+  )
+  assert_true(b.dump_summaries().contains("cambium_entity_early_cutoff"))
+}
+
+///|
+test "bench: batch updating 100 inputs under 1 revision" {
+  let b : @bench.Bench = @bench.Bench()
+  given _b : @bench.Bench = b
+  let rt = @cambium.Runtime::new()
+  let inp : @cambium.Input[Int32, Int32] = rt.new_input(name="cell")
+  let mut tick = 0
+  bench_run(
+    "cambium_batch_100_inputs",
+    () => {
+      tick += 1
+      let _ = rt.batch(
+        () => {
+          for i in 0..<100 {
+            let _ = inp.set(i, tick + i)
+          }
+        },
+      ) catch {
+        _ => false
+      }
+      b.keep(rt.revision().as_int64().to_int())
+    },
+  )
+  assert_true(b.dump_summaries().contains("cambium_batch_100_inputs"))
+}
+
+///|
+test "bench: fixpoint query convergence" {
+  let b : @bench.Bench = @bench.Bench()
+  given _b : @bench.Bench = b
+  let rt = @cambium.Runtime::new()
+  let target : @cambium.Input[Unit, Int32] = rt.new_input(name="target")
+  let fp_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let fp = rt.new_memo_fixpoint(
+    name="fp",
+    initial=_ => 0,
+    max_iterations=32,
+    _ => {
+      let t = target.get_or((), 5)
+      let prev = fp_ref.val.unwrap().get(())
+      if prev < t {
+        prev + 1
+      } else {
+        prev
+      }
+    },
+  )
+  fp_ref.val = Some(fp)
+  let mut tick = 0
+  bench_run(
+    "cambium_fixpoint_converge",
+    () => {
+      tick += 1
+      let _ = target.set((), 5 + tick % 4) catch {
+        _ => false
+      }
+      let v = fp.get(()) catch {
+        _ => 0
+      }
+      b.keep(v)
+    },
+  )
+  assert_true(b.dump_summaries().contains("cambium_fixpoint_converge"))
+}
+
+///|
+test "bench: O(1) LRU throughput over 1000 keys" {
+  let b : @bench.Bench = @bench.Bench()
+  given _b : @bench.Bench = b
+  let rt = @cambium.Runtime::new()
+  let q = rt.new_memo(name="lru", lru_capacity=128, k => k * 7)
+  let mut idx = 0
+  bench_run(
+    "cambium_lru_1000",
+    () => {
+      let mut s = 0
+      for _ in 0..<100 {
+        idx = (idx + 37) % 1000
+        s += q.get(idx) catch {
+          _ => 0
+        }
+      }
+      b.keep(s)
+    },
+  )
+  assert_true(b.dump_summaries().contains("cambium_lru_1000"))
+}

@@ -1,0 +1,1484 @@
+///|
+priv enum CycleHandler[K, V] {
+  Error
+  Recover((K, Array[String]) -> V)
+  Fixpoint((K) -> V, Int32)
+}
+
+///|
+priv struct MemoSlot[K, V] {
+  slot_idx : Int32
+  key : K
+  mut initialized : Bool
+  mut value : V?
+  mut verified_at : Int64
+  mut changed_at : Int64
+  mut deps_changed_at : Int64
+  mut last_accessed_at : Int64
+  mut durability : Durability
+  mut deps : Array[DepId]
+  mut cycle_peers : Array[DepId]
+  mut cycle_tainted : Bool
+  mut provisional : V?
+  mut provisional_epoch : Int32
+  mut cycle_head : Bool
+  mut cycle_triggered : Bool
+  mut lru_prev : Int32
+  mut lru_next : Int32
+}
+
+///|
+/// Memoized tracked query table with table-level dispatch, `Verifying`-guarded
+/// deep dependency verification, durability fast-paths, early cutoff (or custom
+/// equality / no-cutoff), transactional fixpoint iteration, `O(1)` intrusive
+/// doubly-linked LRU eviction, and `explain()`.
+struct Memo[K, V] {
+  rt : Runtime
+  table_id : Int32
+  name : String
+  lru_capacity : Int32
+  cycle_handler : CycleHandler[K, V]
+  eq_fn : (V, V) -> Bool
+  compute : (K) -> V raise CambiumError
+  slots : Map[K, MemoSlot[K, V]]
+  by_idx : Map[Int32, MemoSlot[K, V]]
+  mut lru_head : Int32
+  mut lru_tail : Int32
+  mut lru_len : Int32
+  mut next_slot : Int32
+}
+
+///|
+fn[K : Eq + Hash, V] new_memo_impl(
+  rt : Runtime,
+  name : String,
+  lru_capacity : Int32,
+  cycle_handler : CycleHandler[K, V],
+  eq_fn : (V, V) -> Bool,
+  compute : (K) -> V raise CambiumError,
+) -> Memo[K, V] {
+  let table_id = rt.register_table(noop_table_ops())
+  let tbl : Memo[K, V] = {
+    rt,
+    table_id,
+    name,
+    lru_capacity: if lru_capacity < 0 { 0 } else { lru_capacity },
+    cycle_handler,
+    eq_fn,
+    compute,
+    slots: Map([]),
+    by_idx: Map([]),
+    lru_head: -1,
+    lru_tail: -1,
+    lru_len: 0,
+    next_slot: 0,
+  }
+  rt.set_table_ops(
+    table_id,
+    {
+      verify: idx => {
+        match tbl.by_idx.get(idx) {
+          Some(slot) => {
+            let res : #(
+              changed_at : Int64,
+              value : V,
+              is_fallback : Bool,
+            ) = tbl.verify_slot(slot)
+            res.changed_at
+          }
+          None => rt.revision
+        }
+      },
+      durability: idx => {
+        match tbl.by_idx.get(idx) {
+          Some(slot) =>
+            if slot.cycle_tainted { Durability::Low } else { slot.durability }
+          None => Durability::Low
+        }
+      },
+      walk_deps: (idx, visit, seen) => {
+        given _rt : Runtime = rt
+        match tbl.by_idx.get(idx) {
+          Some(slot) => {
+            for d in slot.deps {
+              let dk = d.key()
+              if !seen.contains(dk) {
+                seen[dk] = true
+                visit(d)
+                rt_walk_dep_transitive(d, visit, seen)
+              }
+            }
+            for d in slot.cycle_peers {
+              let dk = d.key()
+              if !seen.contains(dk) {
+                seen[dk] = true
+                visit(d)
+                rt_walk_dep_transitive(d, visit, seen)
+              }
+            }
+          }
+          None => ()
+        }
+      },
+      label: idx => "\{tbl.name}#\{idx}",
+      changed_at: idx => {
+        match tbl.by_idx.get(idx) {
+          Some(slot) => slot.changed_at
+          None => rt.revision
+        }
+      },
+      deps_changed_at: idx => {
+        match tbl.by_idx.get(idx) {
+          Some(slot) => slot.deps_changed_at
+          None => rt.revision
+        }
+      },
+      invalidate_verified_at: idx => {
+        match tbl.by_idx.get(idx) {
+          Some(slot) => if slot.initialized { slot.verified_at = 0L }
+          None => ()
+        }
+      },
+      exists: idx => tbl.by_idx.contains(idx),
+      mark_live: (cutoff, live) => {
+        given _rt : Runtime = rt
+        for _, slot in tbl.by_idx {
+          if slot.initialized && slot.last_accessed_at >= cutoff {
+            let root_id : DepId = {
+              table_id: tbl.table_id,
+              slot_idx: slot.slot_idx,
+            }
+            let rk = root_id.key()
+            if !live.contains(rk) {
+              live[rk] = true
+              for d in slot.deps {
+                let dk = d.key()
+                if !live.contains(dk) {
+                  live[dk] = true
+                  rt_walk_dep_transitive(d, _ => (), live)
+                }
+              }
+              for d in slot.cycle_peers {
+                let dk = d.key()
+                if !live.contains(dk) {
+                  live[dk] = true
+                  rt_walk_dep_transitive(d, _ => (), live)
+                }
+              }
+            }
+          }
+        }
+      },
+      sweep: (cutoff, live) => {
+        given _rt : Runtime = rt
+        let dead : Array[(K, MemoSlot[K, V])] = []
+        for k, slot in tbl.slots {
+          let dk = DepId::{
+            table_id: tbl.table_id,
+            slot_idx: slot.slot_idx,
+          }.key()
+          if (!slot.initialized || slot.last_accessed_at < cutoff) &&
+            !live.contains(dk) {
+            dead.push((k, slot))
+          }
+        }
+        for pair in dead {
+          let slot = pair.1
+          tbl.lru_unlink(slot)
+          tbl.slots.remove(pair.0)
+          tbl.by_idx.remove(slot.slot_idx)
+          rt_notify_slot_evicted(
+            { table_id: tbl.table_id, slot_idx: slot.slot_idx, },
+          )
+        }
+        #(memos = dead.length(), inputs = 0, entities = 0)
+      },
+      clear_cache: () => {
+        given _rt : Runtime = rt
+        let dead : Array[DepId] = []
+        for _, slot in tbl.by_idx {
+          dead.push({ table_id: tbl.table_id, slot_idx: slot.slot_idx, })
+        }
+        tbl.slots.clear()
+        tbl.by_idx.clear()
+        tbl.lru_head = -1
+        tbl.lru_tail = -1
+        tbl.lru_len = 0
+        for id in dead {
+          rt_notify_slot_evicted(id)
+        }
+      },
+      audit: () => {
+        let issues : Array[String] = []
+        if tbl.slots.length() != tbl.by_idx.length() {
+          issues.push(
+            "memo '\{tbl.name}' slots (\{tbl.slots.length()}) != by_idx (\{tbl.by_idx.length()})",
+          )
+        }
+        if tbl.lru_len != tbl.by_idx.length() {
+          issues.push(
+            "memo '\{tbl.name}' lru_len (\{tbl.lru_len}) != by_idx (\{tbl.by_idx.length()})",
+          )
+        }
+        // Verify intrusive LRU doubly-linked list integrity in both directions.
+        let mut fwd_count = 0
+        let mut cur = tbl.lru_head
+        let mut prev_seen = -1
+        let visited_lru : Map[Int32, Bool] = Map([])
+        while cur != -1 {
+          if visited_lru.contains(cur) {
+            issues.push(
+              "memo '\{tbl.name}' lru list contains a cycle at #\{cur}",
+            )
+            break
+          }
+          visited_lru[cur] = true
+          match tbl.by_idx.get(cur) {
+            None => {
+              issues.push(
+                "memo '\{tbl.name}' lru references missing slot #\{cur}",
+              )
+              break
+            }
+            Some(s) => {
+              if s.lru_prev != prev_seen {
+                issues.push(
+                  "memo '\{tbl.name}' lru_prev mismatch at #\{cur}: expected \{prev_seen}, got \{s.lru_prev}",
+                )
+              }
+              prev_seen = cur
+              cur = s.lru_next
+              fwd_count += 1
+            }
+          }
+        }
+        if fwd_count != tbl.lru_len {
+          issues.push(
+            "memo '\{tbl.name}' lru forward count (\{fwd_count}) != lru_len (\{tbl.lru_len})",
+          )
+        }
+        if prev_seen != tbl.lru_tail {
+          issues.push(
+            "memo '\{tbl.name}' lru_tail (\{tbl.lru_tail}) != end of list (\{prev_seen})",
+          )
+        }
+        for _, slot in tbl.by_idx {
+          if !slot.initialized {
+            issues.push(
+              "memo '\{tbl.name}#\{slot.slot_idx}' left uninitialized outside query",
+            )
+          }
+          if slot.cycle_head ||
+            slot.cycle_triggered ||
+            slot.provisional is Some(_) {
+            issues.push(
+              "memo '\{tbl.name}#\{slot.slot_idx}' has dangling fixpoint state",
+            )
+          }
+          if slot.initialized &&
+            (slot.changed_at > rt.revision ||
+              slot.verified_at > rt.revision ||
+              (slot.verified_at > 0L && slot.changed_at > slot.verified_at)) {
+            issues.push(
+              "memo '\{tbl.name}#\{slot.slot_idx}' invalid timestamps: changed=\{slot.changed_at}, verified=\{slot.verified_at}, rev=\{rt.revision}",
+            )
+          }
+        }
+        issues
+      },
+      collect_dot: out => {
+        let esc_name = dot_escape(tbl.name)
+        for idx, slot in tbl.by_idx {
+          let node_id = DepId::{
+            table_id: tbl.table_id,
+            slot_idx: idx,
+          }.dot_node()
+          out.write_string(
+            "  \"\{node_id}\" [label=\"\{esc_name}#\{idx}\\nR\{slot.changed_at} \{slot.durability}\"];\n",
+          )
+          for d in slot.deps {
+            out.write_string("  \"\{node_id}\" -> \"\{d.dot_node()}\";\n")
+          }
+          for d in slot.cycle_peers {
+            out.write_string(
+              "  \"\{node_id}\" -> \"\{d.dot_node()}\" [style=dashed];\n",
+            )
+          }
+        }
+      },
+      collect_snapshot: out => {
+        for idx, slot in tbl.by_idx {
+          let dep_labels : Array[String] = []
+          for d in slot.deps {
+            dep_labels.push(rt.dep_label(d))
+          }
+          out.push(
+            {
+              kind: SnapshotNodeKind::Memo,
+              table: tbl.name,
+              label: "\{tbl.name}#\{idx}",
+              changed_at: Revision::from_raw(slot.changed_at),
+              verified_at: Revision::from_raw(slot.verified_at),
+              durability: slot.durability,
+              live: slot.value is Some(_),
+              deps: dep_labels,
+            },
+          )
+        }
+      },
+    },
+  )
+  tbl
+}
+
+///|
+/// Creates a new memoized query attached to this `Runtime` that raises
+/// `CambiumError::Cycle` on dependency cycles.
+pub fn[K : Eq + Hash, V : Eq] Runtime::new_memo(
+  self : Runtime,
+  name~ : String = "memo",
+  lru_capacity~ : Int32 = 0,
+  compute : (K) -> V raise CambiumError,
+) -> Memo[K, V] {
+  new_memo_impl(self, name, lru_capacity, .Error, (a, b) => a == b, compute)
+}
+
+///|
+/// Creates a memoized query with a custom equality predicate for early cutoff
+/// (works for types without `Eq` or with structural equality).
+pub fn[K : Eq + Hash, V] Runtime::new_memo_with_eq(
+  self : Runtime,
+  name~ : String = "memo",
+  lru_capacity~ : Int32 = 0,
+  eq~ : (V, V) -> Bool,
+  compute : (K) -> V raise CambiumError,
+) -> Memo[K, V] {
+  new_memo_impl(self, name, lru_capacity, .Error, eq, compute)
+}
+
+///|
+/// Creates a memoized query that disables early cutoff (always marks downstream
+/// dirty when recomputed; useful for non-`Eq` or huge immutable values).
+pub fn[K : Eq + Hash, V] Runtime::new_memo_no_cutoff(
+  self : Runtime,
+  name~ : String = "memo",
+  lru_capacity~ : Int32 = 0,
+  compute : (K) -> V raise CambiumError,
+) -> Memo[K, V] {
+  new_memo_impl(self, name, lru_capacity, .Error, (_a, _b) => false, compute)
+}
+
+///|
+/// Creates a memoized query that recovers from dependency cycles by calling
+/// `recover(key, cycle_chain)` to produce a fallback value.
+pub fn[K : Eq + Hash, V : Eq] Runtime::new_memo_with_recovery(
+  self : Runtime,
+  name~ : String = "memo",
+  lru_capacity~ : Int32 = 0,
+  recover~ : (K, Array[String]) -> V,
+  compute : (K) -> V raise CambiumError,
+) -> Memo[K, V] {
+  new_memo_impl(
+    self,
+    name,
+    lru_capacity,
+    .Recover(recover),
+    (a, b) => a == b,
+    compute,
+  )
+}
+
+///|
+/// Creates a memoized query that resolves cycles via monotone fixpoint
+/// iteration starting from `initial(key)` using custom equality `eq`.
+pub fn[K : Eq + Hash, V] Runtime::new_memo_fixpoint_with_eq(
+  self : Runtime,
+  name~ : String = "memo",
+  lru_capacity~ : Int32 = 0,
+  initial~ : (K) -> V,
+  eq~ : (V, V) -> Bool,
+  max_iterations~ : Int32 = 64,
+  compute : (K) -> V raise CambiumError,
+) -> Memo[K, V] {
+  let limit = if max_iterations < 1 { 1 } else { max_iterations }
+  new_memo_impl(
+    self,
+    name,
+    lru_capacity,
+    .Fixpoint(initial, limit),
+    eq,
+    compute,
+  )
+}
+
+///|
+/// Creates a memoized query that resolves cycles via monotone fixpoint
+/// iteration starting from `initial(key)`, up to `max_iterations` rounds.
+pub fn[K : Eq + Hash, V : Eq] Runtime::new_memo_fixpoint(
+  self : Runtime,
+  name~ : String = "memo",
+  lru_capacity~ : Int32 = 0,
+  initial~ : (K) -> V,
+  max_iterations~ : Int32 = 64,
+  compute : (K) -> V raise CambiumError,
+) -> Memo[K, V] {
+  let limit = if max_iterations < 1 { 1 } else { max_iterations }
+  new_memo_impl(
+    self,
+    name,
+    lru_capacity,
+    .Fixpoint(initial, limit),
+    (a, b) => a == b,
+    compute,
+  )
+}
+
+///|
+fn[K, V] Memo::lru_unlink(self : Memo[K, V], slot : MemoSlot[K, V]) -> Unit {
+  if slot.lru_prev != -1 {
+    match self.by_idx.get(slot.lru_prev) {
+      Some(p) => {
+        p.lru_next = slot.lru_next
+      }
+      None => ()
+    }
+  } else if self.lru_head == slot.slot_idx {
+    self.lru_head = slot.lru_next
+  }
+  if slot.lru_next != -1 {
+    match self.by_idx.get(slot.lru_next) {
+      Some(n) => {
+        n.lru_prev = slot.lru_prev
+      }
+      None => ()
+    }
+  } else if self.lru_tail == slot.slot_idx {
+    self.lru_tail = slot.lru_prev
+  }
+  slot.lru_prev = -1
+  slot.lru_next = -1
+  self.lru_len -= 1
+}
+
+///|
+fn[K, V] Memo::lru_push_head(self : Memo[K, V], slot : MemoSlot[K, V]) -> Unit {
+  slot.lru_prev = -1
+  slot.lru_next = self.lru_head
+  if self.lru_head != -1 {
+    match self.by_idx.get(self.lru_head) {
+      Some(h) => {
+        h.lru_prev = slot.slot_idx
+      }
+      None => ()
+    }
+  } else {
+    self.lru_tail = slot.slot_idx
+  }
+  self.lru_head = slot.slot_idx
+  self.lru_len += 1
+}
+
+///|
+fn[K, V] Memo::lru_touch(self : Memo[K, V], slot : MemoSlot[K, V]) -> Unit {
+  if self.lru_head == slot.slot_idx {
+    return
+  }
+  self.lru_unlink(slot)
+  self.lru_push_head(slot)
+}
+
+///|
+fn[K : Eq + Hash, V] Memo::ensure_slot(
+  self : Memo[K, V],
+  key : K,
+) -> MemoSlot[K, V] {
+  given _rt : Runtime = self.rt
+  match self.slots.get(key) {
+    Some(slot) => slot
+    None => {
+      let slot_idx = self.next_slot
+      self.next_slot += 1
+      let slot : MemoSlot[K, V] = {
+        slot_idx,
+        key,
+        initialized: false,
+        value: None,
+        verified_at: 0L,
+        changed_at: 0L,
+        deps_changed_at: 0L,
+        last_accessed_at: rt_revision(),
+        durability: Durability::High,
+        deps: [],
+        cycle_peers: [],
+        cycle_tainted: false,
+        provisional: None,
+        provisional_epoch: 0,
+        cycle_head: false,
+        cycle_triggered: false,
+        lru_prev: -1,
+        lru_next: -1,
+      }
+      self.slots[key] = slot
+      self.by_idx[slot_idx] = slot
+      self.lru_push_head(slot)
+      slot
+    }
+  }
+}
+
+///|
+fn[K : Eq + Hash, V] Memo::maybe_evict_lru_protected(
+  self : Memo[K, V],
+  protected_keys : Map[UInt64, Bool],
+) -> Unit {
+  given _rt : Runtime = self.rt
+  if self.lru_capacity <= 0 || rt_in_query() {
+    return
+  }
+  if self.rt.defer_lru_depth > 0 {
+    let prot_copy = protected_keys.copy()
+    self.rt.deferred_lru_evicts.push(
+      () => { self.maybe_evict_lru_protected(prot_copy) },
+    )
+    return
+  }
+  self.rt.begin_eviction_batch()
+  defer self.rt.end_eviction_batch()
+  let mut cursor = self.lru_tail
+  while self.lru_len > self.lru_capacity && cursor != -1 {
+    match self.by_idx.get(cursor) {
+      None => break
+      Some(slot) => {
+        let next_cursor = slot.lru_prev
+        let sk = DepId::{
+          table_id: self.table_id,
+          slot_idx: slot.slot_idx,
+        }.key()
+        if !protected_keys.contains(sk) {
+          self.lru_unlink(slot)
+          self.slots.remove(slot.key)
+          self.by_idx.remove(slot.slot_idx)
+          rt_notify_slot_evicted(
+            { table_id: self.table_id, slot_idx: slot.slot_idx, },
+          )
+        }
+        cursor = next_cursor
+      }
+    }
+  }
+}
+
+///|
+fn[K : Eq + Hash, V] Memo::maybe_evict_lru(
+  self : Memo[K, V],
+  keep_slot_idx : Int32,
+) -> Unit {
+  given _rt : Runtime = self.rt
+  if self.lru_capacity <= 0 || rt_in_query() {
+    return
+  }
+  let prot : Map[UInt64, Bool] = Map([])
+  prot[DepId::{
+    table_id: self.table_id,
+    slot_idx: keep_slot_idx,
+  }.key()] = true
+  self.maybe_evict_lru_protected(prot)
+}
+
+///|
+fn dep_list_equal(a : Array[DepId], b : Array[DepId]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i].key() != b[i].key() {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn[K, V] Memo::commit_slot_value(
+  self : Memo[K, V],
+  slot : MemoSlot[K, V],
+  label : String,
+  rev : Int64,
+  new_val : V,
+  deps : Array[DepId],
+  peers : Array[DepId],
+  durability : Durability,
+  tainted : Bool,
+) -> Int64 {
+  given _rt : Runtime = self.rt
+  let was_init = slot.initialized
+  let deps_same = was_init &&
+    dep_list_equal(slot.deps, deps) &&
+    dep_list_equal(slot.cycle_peers, peers)
+  let mut unchanged = false
+  if was_init {
+    match slot.value {
+      Some(old_val) => if (self.eq_fn)(old_val, new_val) { unchanged = true }
+      None => ()
+    }
+  }
+  if unchanged {
+    self.rt.counters.early_cutoffs += 1
+    rt_emit(.DidEarlyCutoff(query=label))
+  } else {
+    slot.value = Some(new_val)
+    slot.changed_at = rev
+    slot.initialized = true
+    rt_emit(.DidRecompute(query=label, revision=Revision::from_raw(rev)))
+  }
+  if !deps_same {
+    slot.deps_changed_at = rev
+  }
+  slot.verified_at = rev
+  slot.last_accessed_at = rev
+  slot.deps = deps
+  slot.cycle_peers = peers
+  slot.durability = if tainted { Durability::Low } else { durability }
+  slot.cycle_tainted = tainted
+  slot.provisional = None
+  slot.provisional_epoch = self.rt.fixpoint_epoch
+  slot.changed_at
+}
+
+///|
+fn[K : Eq + Hash, V] Memo::stage_cycle_participant(
+  self : Memo[K, V],
+  slot : MemoSlot[K, V],
+  dep_id : DepId,
+  label : String,
+  frame : ActiveFrame,
+  new_val : V,
+  deps : Array[DepId],
+  tainted : Bool,
+) -> Unit {
+  slot.provisional = Some(new_val)
+  slot.provisional_epoch = self.rt.fixpoint_epoch
+  let commit = (
+    final_deps : Array[DepId],
+    final_peers : Array[DepId],
+    final_dur : Durability,
+    final_tainted : Bool,
+  ) => {
+    let crev = self.rt.revision
+    commit_frame_side_effects(frame, final_dur)
+    let _ = self.commit_slot_value(
+      slot,
+      label,
+      crev,
+      new_val,
+      final_deps,
+      final_peers,
+      final_dur,
+      final_tainted,
+    )
+  }
+  let rollback = (evict_uninit : Bool) => {
+    rollback_frame_side_effects(frame)
+    slot.provisional = None
+    if evict_uninit && !slot.initialized {
+      self.cleanup_uninitialized_slot(slot.key, slot, true)
+    }
+  }
+  let evict = (prot : Map[UInt64, Bool]) => {
+    self.maybe_evict_lru_protected(prot)
+  }
+  self.rt.register_cycle_participant(
+    { id: dep_id, deps, tainted, commit, rollback, evict, },
+  )
+}
+
+///|
+/// Verifies and (if stale) recomputes `slot`, returning `#(changed_at~, value~, is_fallback~)`.
+fn[K : Eq + Hash, V] Memo::verify_slot(
+  self : Memo[K, V],
+  slot : MemoSlot[K, V],
+) -> #(changed_at : Int64, value : V, is_fallback : Bool) raise CambiumError {
+  given _rt : Runtime = self.rt
+  rt_check_cancelled()
+  let rev = rt_revision()
+  let dep_id : DepId = { table_id: self.table_id, slot_idx: slot.slot_idx, }
+  let label = "\{self.name}#\{slot.slot_idx}"
+
+  // 1. O(1) active-stack cycle check (covers both Verifying and Executing frames).
+  match self.rt.active_pos(dep_id) {
+    Some(hit_idx) => {
+      let chain = self.rt.build_cycle_chain(hit_idx, label)
+      rt_emit(.DidDetectCycle(chain~))
+      match self.cycle_handler {
+        CycleHandler::Error => raise Cycle(chain)
+        CycleHandler::Recover(recover_fn) => {
+          self.rt.mark_cycle_tainted(hit_idx)
+          self.rt.counters.cycle_recoveries += 1
+          rt_emit(.DidRecoverCycle(query=label, iterations=0))
+          return #(
+            changed_at = rev,
+            value = recover_fn(slot.key, chain),
+            is_fallback = true,
+          )
+        }
+        CycleHandler::Fixpoint(initial_fn, _limit) => {
+          slot.cycle_head = true
+          slot.cycle_triggered = true
+          if self.rt.active_stack[hit_idx].kind is FrameKind::Verifying {
+            // Hitting a Verifying fixpoint ancestor marks the chain from
+            // `hit_idx` onward tainted so intermediate callees abort committing
+            // provisional values until the head runs its fixpoint loop.
+            self.rt.mark_cycle_tainted(hit_idx)
+            self.rt.mark_fixpoint_tainted(hit_idx)
+          } else {
+            self.rt.mark_fixpoint_tainted(hit_idx + 1)
+          }
+          let prov = match slot.provisional {
+            Some(v) => v
+            None => {
+              let init = initial_fn(slot.key)
+              slot.provisional = Some(init)
+              init
+            }
+          }
+          return #(changed_at = rev, value = prov, is_fallback = true)
+        }
+      }
+    }
+    None => ()
+  }
+
+  slot.last_accessed_at = rev
+  self.lru_touch(slot)
+
+  // Inside an active fixpoint cycle, reuse this epoch's provisional value (or
+  // a value already staged in a strictly enclosing cycle head).
+  if rt_in_cycle() {
+    match slot.provisional {
+      Some(pv) =>
+        if slot.provisional_epoch == self.rt.fixpoint_epoch ||
+          self.rt.is_staged_in_enclosing_cycle(dep_id) {
+          self.rt.counters.cache_hits += 1
+          return #(changed_at = rev, value = pv, is_fallback = true)
+        }
+      None => ()
+    }
+  }
+
+  if slot.initialized && slot.provisional is None {
+    let same_epoch = !slot.cycle_tainted ||
+      slot.provisional_epoch == self.rt.fixpoint_epoch
+    // 2. Same-revision cache hit.
+    if slot.verified_at == rev && same_epoch {
+      self.rt.counters.cache_hits += 1
+      match slot.value {
+        Some(v) =>
+          return #(changed_at = slot.changed_at, value = v, is_fallback = false)
+        None => ()
+      }
+    }
+    // 3. Durability fast-path (disabled for cycle-tainted slots).
+    if !slot.cycle_tainted &&
+      self.rt.last_changed_at_raw(slot.durability) <= slot.verified_at {
+      self.rt.counters.durability_skips += 1
+      slot.verified_at = rev
+      rt_emit(.DidValidateMemo(query=label, via_durability=true))
+      match slot.value {
+        Some(v) =>
+          return #(changed_at = slot.changed_at, value = v, is_fallback = false)
+        None => ()
+      }
+    }
+    // 4. Deep verification guarded by a `Verifying` stack frame.
+    if !slot.cycle_tainted {
+      self.rt.counters.deep_verifications += 1
+      let mut dirty = false
+      let mut min_dur : Durability = Durability::High
+      self.rt.push_frame(dep_id, .Verifying, label)
+      let vframe = {
+        errdefer {
+          let _ = self.rt.pop_frame()
+          slot.cycle_head = false
+          slot.cycle_triggered = false
+          slot.provisional = None
+        }
+        for dep in slot.deps {
+          rt_check_cancelled()
+          let dep_changed = rt_verify_dep(dep)
+          if slot.cycle_triggered || dep_changed > slot.verified_at {
+            dirty = true
+            break
+          }
+          min_dur = min_dur.min(rt_dep_durability(dep))
+        }
+        self.rt.pop_frame()
+      }
+      let triggered_during_verify = slot.cycle_triggered
+      if triggered_during_verify || slot.cycle_head {
+        slot.cycle_head = false
+        slot.cycle_triggered = false
+        slot.provisional = None
+      }
+      if !dirty && !vframe.cycle_tainted && !triggered_during_verify {
+        slot.verified_at = rev
+        slot.durability = min_dur
+        rt_emit(.DidValidateMemo(query=label, via_durability=false))
+        match slot.value {
+          Some(v) =>
+            return #(
+              changed_at = slot.changed_at,
+              value = v,
+              is_fallback = false,
+            )
+          None => ()
+        }
+      }
+    }
+  }
+
+  // 5. Recompute inside a tracked `Executing` frame.
+  let is_fixpoint_head = match self.cycle_handler {
+    CycleHandler::Fixpoint(_, _) => true
+    _ => false
+  }
+  let max_iters = match self.cycle_handler {
+    CycleHandler::Fixpoint(_, limit) => limit
+    _ => 1
+  }
+
+  if is_fixpoint_head {
+    // If re-executing inside an outer fixpoint cycle, roll back any prior
+    // staged attempt for this slot before starting fresh.
+    if rt_in_cycle() {
+      self.rt.rollback_cycle_participant(dep_id)
+    }
+    self.rt.push_cycle_head()
+    let mut iter = 0
+    while true {
+      let cancel_check = try {
+        rt_check_cancelled()
+        None
+      } catch {
+        e => Some(e)
+      }
+      if cancel_check is Some(err) {
+        let ch = self.rt.pop_cycle_head()
+        for p in ch.participants {
+          (p.rollback)(true)
+        }
+        slot.cycle_head = false
+        slot.cycle_triggered = false
+        slot.provisional = None
+        raise err
+      }
+      let was_triggered = slot.cycle_triggered
+      slot.cycle_triggered = false
+      rt_emit(.WillExecute(query=label))
+      self.rt.push_frame(dep_id, .Executing, label)
+      let active_frame = self.rt.active_stack[self.rt.active_stack.length() - 1]
+      self.rt.prepare_hooks_for_frame(active_frame)
+      let (frame, new_val) = {
+        errdefer {
+          let f = self.rt.pop_frame()
+          rollback_frame_side_effects(f)
+          let ch = self.rt.pop_cycle_head()
+          for p in ch.participants {
+            (p.rollback)(true)
+          }
+          slot.cycle_head = false
+          slot.cycle_triggered = false
+          slot.provisional = None
+        }
+        let v = (self.compute)(slot.key)
+        let f = self.rt.pop_frame()
+        (f, v)
+      }
+      self.rt.counters.recomputations += 1
+
+      if slot.cycle_triggered || (was_triggered && slot.cycle_head) {
+        match self.cycle_handler {
+          CycleHandler::Fixpoint(initial_fn, _limit) => {
+            iter += 1
+            self.rt.counters.fixpoint_iterations += 1
+            let prev_prov = match slot.provisional {
+              Some(p) => p
+              None => initial_fn(slot.key)
+            }
+            if (self.eq_fn)(new_val, prev_prov) {
+              // Converged. Pop inner cycle head.
+              let ch = self.rt.pop_cycle_head()
+              let participant_keys : Map[UInt64, Bool] = Map([])
+              participant_keys[dep_id.key()] = true
+              for p in ch.participants {
+                participant_keys[p.id.key()] = true
+              }
+              let ext_deps : Array[DepId] = []
+              let ext_seen : Map[UInt64, Bool] = Map([])
+              for d in frame.deps {
+                let dk = d.key()
+                if !participant_keys.contains(dk) && !ext_seen.contains(dk) {
+                  ext_seen[dk] = true
+                  ext_deps.push(d)
+                }
+              }
+              for p in ch.participants {
+                for d in p.deps {
+                  let dk = d.key()
+                  if !participant_keys.contains(dk) && !ext_seen.contains(dk) {
+                    ext_seen[dk] = true
+                    ext_deps.push(d)
+                  }
+                }
+              }
+              // Derive cycle durability from external dependencies only.
+              let mut ext_dur : Durability = Durability::High
+              for d in ext_deps {
+                ext_dur = ext_dur.min(rt_dep_durability(d))
+              }
+              slot.cycle_head = false
+              slot.cycle_triggered = false
+              if rt_in_cycle() && frame.fixpoint_tainted {
+                for p in ch.participants {
+                  self.rt.register_cycle_participant(p)
+                }
+                self.stage_cycle_participant(
+                  slot,
+                  dep_id,
+                  label,
+                  frame,
+                  new_val,
+                  ext_deps,
+                  false,
+                )
+                self.rt.counters.cycle_recoveries += 1
+                rt_emit(.DidRecoverCycle(query=label, iterations=iter))
+                return #(
+                  changed_at = rt_revision(),
+                  value = new_val,
+                  is_fallback = true,
+                )
+              }
+              let all_peers : Array[DepId] = [dep_id]
+              let peer_seen : Map[UInt64, Bool] = Map([])
+              peer_seen[dep_id.key()] = true
+              for p in ch.participants {
+                let pk = p.id.key()
+                if !peer_seen.contains(pk) {
+                  peer_seen[pk] = true
+                  all_peers.push(p.id)
+                }
+              }
+              commit_frame_side_effects(frame, ext_dur)
+              for p in ch.participants {
+                let peers_for_p : Array[DepId] = []
+                for peer in all_peers {
+                  if peer.key() != p.id.key() {
+                    peers_for_p.push(peer)
+                  }
+                }
+                (p.commit)(ext_deps, peers_for_p, ext_dur, false)
+              }
+              let peers_for_head : Array[DepId] = []
+              for peer in all_peers {
+                if peer.key() != dep_id.key() {
+                  peers_for_head.push(peer)
+                }
+              }
+              let changed_at = self.commit_slot_value(
+                slot,
+                label,
+                rt_revision(),
+                new_val,
+                ext_deps,
+                peers_for_head,
+                ext_dur,
+                false,
+              )
+              self.rt.counters.cycle_recoveries += 1
+              rt_emit(.DidRecoverCycle(query=label, iterations=iter))
+              // Defer LRU eviction until all peers and head have committed.
+              self.rt.begin_eviction_batch()
+              for p in ch.participants {
+                (p.evict)(peer_seen)
+              }
+              self.maybe_evict_lru_protected(peer_seen)
+              self.rt.end_eviction_batch()
+              return #(changed_at~, value = new_val, is_fallback = false)
+            } else {
+              rollback_frame_side_effects(frame)
+              let ch = self.rt.top_cycle_head().unwrap()
+              for p in ch.participants {
+                (p.rollback)(true)
+              }
+              ch.participants = []
+              if iter >= max_iters {
+                let _ = self.rt.pop_cycle_head()
+                slot.cycle_head = false
+                slot.cycle_triggered = false
+                slot.provisional = None
+                raise FixpointLimitExceeded(label, max_iters)
+              }
+              slot.provisional = Some(new_val)
+              slot.cycle_triggered = true
+              self.rt.fixpoint_epoch += 1
+              continue
+            }
+          }
+          _ => ()
+        }
+      }
+
+      // No cycle occurred during this Fixpoint memo execution.
+      let ch = self.rt.pop_cycle_head()
+      slot.cycle_head = false
+      slot.cycle_triggered = false
+      if rt_in_cycle() && frame.fixpoint_tainted {
+        for p in ch.participants {
+          self.rt.register_cycle_participant(p)
+        }
+        self.stage_cycle_participant(
+          slot,
+          dep_id,
+          label,
+          frame,
+          new_val,
+          frame.deps,
+          frame.cycle_tainted,
+        )
+        return #(
+          changed_at = rt_revision(),
+          value = new_val,
+          is_fallback = true,
+        )
+      }
+      // If an ancestor is `Verifying` and our execution was tainted by it,
+      // abort committing provisional state until the ancestor enters fixpoint.
+      if (frame.cycle_tainted || frame.fixpoint_tainted) &&
+        self.rt.has_verifying_frame() {
+        rollback_frame_side_effects(frame)
+        for p in ch.participants {
+          (p.rollback)(true)
+        }
+        if !slot.initialized {
+          self.cleanup_uninitialized_slot(slot.key, slot, true)
+        }
+        return #(
+          changed_at = rt_revision(),
+          value = new_val,
+          is_fallback = true,
+        )
+      }
+      let protected_keys : Map[UInt64, Bool] = Map([])
+      protected_keys[dep_id.key()] = true
+      for p in ch.participants {
+        protected_keys[p.id.key()] = true
+        let mut p_dur : Durability = Durability::High
+        if p.tainted {
+          p_dur = Durability::Low
+        } else {
+          for d in p.deps {
+            p_dur = p_dur.min(rt_dep_durability(d))
+          }
+        }
+        (p.commit)(p.deps, [], p_dur, p.tainted)
+      }
+      let mut real_dur : Durability = Durability::High
+      if frame.cycle_tainted {
+        real_dur = Durability::Low
+      } else {
+        for d in frame.deps {
+          real_dur = real_dur.min(rt_dep_durability(d))
+        }
+      }
+      commit_frame_side_effects(frame, real_dur)
+      let changed_at = self.commit_slot_value(
+        slot,
+        label,
+        rt_revision(),
+        new_val,
+        frame.deps,
+        [],
+        real_dur,
+        frame.cycle_tainted,
+      )
+      self.rt.begin_eviction_batch()
+      for p in ch.participants {
+        (p.evict)(protected_keys)
+      }
+      self.maybe_evict_lru_protected(protected_keys)
+      self.rt.end_eviction_batch()
+      return #(changed_at~, value = new_val, is_fallback = false)
+    }
+  }
+
+  // Normal (non-fixpoint-head) execution path.
+  if rt_in_cycle() {
+    self.rt.rollback_cycle_participant(dep_id)
+  }
+  rt_emit(.WillExecute(query=label))
+  self.rt.push_frame(dep_id, .Executing, label)
+  let active_frame = self.rt.active_stack[self.rt.active_stack.length() - 1]
+  self.rt.prepare_hooks_for_frame(active_frame)
+  let (frame, new_val) = {
+    errdefer {
+      let f = self.rt.pop_frame()
+      rollback_frame_side_effects(f)
+    }
+    let v = (self.compute)(slot.key)
+    let f = self.rt.pop_frame()
+    (f, v)
+  }
+  self.rt.counters.recomputations += 1
+
+  if rt_in_cycle() && frame.fixpoint_tainted {
+    self.stage_cycle_participant(
+      slot,
+      dep_id,
+      label,
+      frame,
+      new_val,
+      frame.deps,
+      frame.cycle_tainted,
+    )
+    return #(changed_at = rt_revision(), value = new_val, is_fallback = true)
+  }
+
+  if (frame.cycle_tainted || frame.fixpoint_tainted) &&
+    self.rt.has_verifying_frame() {
+    rollback_frame_side_effects(frame)
+    if !slot.initialized {
+      self.cleanup_uninitialized_slot(slot.key, slot, true)
+    }
+    return #(changed_at = rt_revision(), value = new_val, is_fallback = true)
+  }
+
+  commit_frame_side_effects(frame, frame.durability)
+  let changed_at = self.commit_slot_value(
+    slot,
+    label,
+    rt_revision(),
+    new_val,
+    frame.deps,
+    [],
+    frame.durability,
+    frame.cycle_tainted,
+  )
+  self.maybe_evict_lru(slot.slot_idx)
+  #(changed_at~, value = new_val, is_fallback = false)
+}
+
+///|
+fn[K : Eq + Hash, V] Memo::cleanup_uninitialized_slot(
+  self : Memo[K, V],
+  key : K,
+  slot : MemoSlot[K, V],
+  was_new : Bool,
+) -> Unit {
+  if was_new && !slot.initialized && self.by_idx.contains(slot.slot_idx) {
+    self.lru_unlink(slot)
+    self.slots.remove(key)
+    self.by_idx.remove(slot.slot_idx)
+    self.rt.clear_reset_hooks(
+      { table_id: self.table_id, slot_idx: slot.slot_idx, },
+    )
+  }
+}
+
+///|
+/// Evaluates `key`, returning the memoized value when up to date.
+///
+/// Automatically records a zero-allocation dependency in the enclosing active
+/// query, performs durability skipping, deep verification, early cutoff,
+/// cancellation checking, and cycle handling.
+pub fn[K : Eq + Hash, V] Memo::get(
+  self : Memo[K, V],
+  key : K,
+) -> V raise CambiumError {
+  given _rt : Runtime = self.rt
+  self.rt.on_query_in_batch()
+  let was_new = !self.slots.contains(key)
+  let slot = self.ensure_slot(key)
+  errdefer self.cleanup_uninitialized_slot(key, slot, was_new)
+  let res : #(
+    changed_at : Int64,
+    value : V,
+    is_fallback : Bool,
+  ) = self.verify_slot(slot)
+  let #(value~, is_fallback~, ..) = res
+  if rt_in_query() {
+    if is_fallback && rt_in_cycle() {
+      self.rt.mark_top_frame_fixpoint_tainted()
+    }
+    if self.by_idx.contains(slot.slot_idx) {
+      let dep_id : DepId = { table_id: self.table_id, slot_idx: slot.slot_idx, }
+      let dur : Durability = if is_fallback || slot.cycle_tainted {
+        Durability::Low
+      } else {
+        slot.durability
+      }
+      rt_record_dep(dep_id, dur)
+    }
+  }
+  value
+}
+
+///|
+/// Evaluates `key` so its cache and internal dependencies are up to date
+/// without recording a direct value dependency on the caller frame, returning
+/// `true` if a provisional/cycle fallback value was produced.
+fn[K : Eq + Hash, V] Memo::ensure_verified(
+  self : Memo[K, V],
+  key : K,
+) -> Bool raise CambiumError {
+  self.rt.on_query_in_batch()
+  let was_new = !self.slots.contains(key)
+  let slot = self.ensure_slot(key)
+  errdefer self.cleanup_uninitialized_slot(key, slot, was_new)
+  let res : #(
+    changed_at : Int64,
+    value : V,
+    is_fallback : Bool,
+  ) = self.verify_slot(slot)
+  res.is_fallback
+}
+
+///|
+/// Forces a slot whose transitive dependency graph contains an evicted link to
+/// re-verify and refresh its dependency edges, returning `true` if a fallback
+/// value was produced.
+fn[K : Eq + Hash, V] Memo::force_reverify(
+  self : Memo[K, V],
+  key : K,
+) -> Bool raise CambiumError {
+  match self.slots.get(key) {
+    Some(slot) => {
+      if slot.initialized {
+        slot.verified_at = 0L
+      }
+      let res : #(
+        changed_at : Int64,
+        value : V,
+        is_fallback : Bool,
+      ) = self.verify_slot(slot)
+      res.is_fallback
+    }
+    None => false
+  }
+}
+
+///|
+/// Visits every transitive `DepId` recorded under `(self, key)` starting with
+/// the root slot itself. Caller must ensure `self.get(key)` has been verified.
+fn[K : Eq + Hash, V] Memo::walk_dep_ids(
+  self : Memo[K, V],
+  key : K,
+  visit : (DepId) -> Unit,
+) -> Unit {
+  given _rt : Runtime = self.rt
+  match self.slots.get(key) {
+    None => ()
+    Some(slot) => {
+      let root_id : DepId = {
+        table_id: self.table_id,
+        slot_idx: slot.slot_idx,
+      }
+      let seen : Map[UInt64, Bool] = Map([])
+      seen[root_id.key()] = true
+      visit(root_id)
+      for d in slot.deps {
+        let dk = d.key()
+        if !seen.contains(dk) {
+          seen[dk] = true
+          visit(d)
+          rt_walk_dep_transitive(d, visit, seen)
+        }
+      }
+      for d in slot.cycle_peers {
+        let dk = d.key()
+        if !seen.contains(dk) {
+          seen[dk] = true
+          visit(d)
+          rt_walk_dep_transitive(d, visit, seen)
+        }
+      }
+    }
+  }
+}
+
+///|
+fn[K : Eq + Hash, V] Memo::slot_dep_id(self : Memo[K, V], key : K) -> DepId? {
+  match self.slots.get(key) {
+    Some(slot) => Some({ table_id: self.table_id, slot_idx: slot.slot_idx, })
+    None => None
+  }
+}
+
+///|
+/// Produces a diagnostic explanation of why `(self, key)` is fresh or stale.
+pub fn[K : Eq + Hash, V] Memo::explain(
+  self : Memo[K, V],
+  key : K,
+) -> ExplainReport {
+  given _rt : Runtime = self.rt
+  let rev = rt_revision()
+  match self.slots.get(key) {
+    None =>
+      {
+        query: self.name,
+        initialized: false,
+        verified_at: Revision::from_raw(0L),
+        changed_at: Revision::from_raw(0L),
+        durability: Durability::High,
+        stale: true,
+        reason: "never computed",
+        deps: [],
+      }
+    Some(slot) => {
+      let label = "\{self.name}#\{slot.slot_idx}"
+      let deps : Array[DepInfo] = []
+      let mut any_stale = false
+      for d in slot.deps {
+        let missing = !rt_dep_exists(d)
+        let ch = rt_dep_changed_at(d)
+        let dur = rt_dep_durability(d)
+        let d_stale = missing || ch > slot.verified_at
+        if d_stale {
+          any_stale = true
+        }
+        deps.push(
+          {
+            label: rt_dep_label(d),
+            changed_at: Revision::from_raw(ch),
+            durability: dur,
+            stale: d_stale,
+          },
+        )
+      }
+      let (stale, reason) = if !slot.initialized {
+        (true, "not initialized")
+      } else if any_stale {
+        (true, "one or more dependencies changed")
+      } else if slot.verified_at == rev && !slot.cycle_tainted {
+        (false, "verified at current revision")
+      } else if slot.cycle_tainted {
+        (true, "participated in a cycle")
+      } else if self.rt.last_changed_at_raw(slot.durability) <=
+        slot.verified_at {
+        (false, "durability fast-path clean")
+      } else {
+        (false, "pending verification (direct deps unchanged)")
+      }
+      {
+        query: label,
+        initialized: slot.initialized,
+        verified_at: Revision::from_raw(slot.verified_at),
+        changed_at: Revision::from_raw(slot.changed_at),
+        durability: slot.durability,
+        stale,
+        reason,
+        deps,
+      }
+    }
+  }
+}
+
+///|
+/// Returns `true` when `key` currently has an initialized cached value.
+pub fn[K : Eq + Hash, V] Memo::is_cached(self : Memo[K, V], key : K) -> Bool {
+  match self.slots.get(key) {
+    Some(slot) => slot.initialized
+    None => false
+  }
+}
+
+///|
+/// Returns the cached value for `key` without recomputing or recording a
+/// dependency (useful for stale-while-revalidate / cancellation fallbacks).
+pub fn[K : Eq + Hash, V] Memo::peek(self : Memo[K, V], key : K) -> V? {
+  match self.slots.get(key) {
+    Some(slot) if slot.initialized => slot.value
+    _ => None
+  }
+}
+
+///|
+/// Returns the last `Revision` at which `key`'s value changed, if cached.
+pub fn[K : Eq + Hash, V] Memo::changed_at(
+  self : Memo[K, V],
+  key : K,
+) -> Revision? {
+  match self.slots.get(key) {
+    Some(slot) if slot.initialized => Some(Revision::from_raw(slot.changed_at))
+    _ => None
+  }
+}
+
+///|
+/// Returns the effective `Durability` of `key`, if cached.
+pub fn[K : Eq + Hash, V] Memo::durability_of(
+  self : Memo[K, V],
+  key : K,
+) -> Durability? {
+  match self.slots.get(key) {
+    Some(slot) if slot.initialized =>
+      Some(if slot.cycle_tainted { Durability::Low } else { slot.durability })
+    _ => None
+  }
+}
+
+///|
+/// Evicts a single cached `key` from this memo table and notifies eviction
+/// listeners (e.g. when closing a document in an LSP).
+///
+/// Returns `true` if a slot was evicted. Raises `CambiumError::MutationDuringQuery`
+/// if invoked inside a query.
+pub fn[K : Eq + Hash, V] Memo::evict(
+  self : Memo[K, V],
+  key : K,
+) -> Bool raise CambiumError {
+  given _rt : Runtime = self.rt
+  rt_guard_outside_query(self.name)
+  match self.slots.get(key) {
+    None => false
+    Some(slot) => {
+      self.lru_unlink(slot)
+      self.slots.remove(key)
+      self.by_idx.remove(slot.slot_idx)
+      self.rt.begin_eviction_batch()
+      rt_notify_slot_evicted(
+        { table_id: self.table_id, slot_idx: slot.slot_idx, },
+      )
+      self.rt.end_eviction_batch()
+      true
+    }
+  }
+}
+
+///|
+/// Clears all cached slots in this memo table and notifies eviction listeners.
+///
+/// Raises `CambiumError::MutationDuringQuery` if invoked inside a query.
+pub fn[K, V] Memo::clear(self : Memo[K, V]) -> Unit raise CambiumError {
+  given _rt : Runtime = self.rt
+  rt_guard_outside_query(self.name)
+  let dead : Array[DepId] = []
+  for _, slot in self.by_idx {
+    dead.push({ table_id: self.table_id, slot_idx: slot.slot_idx, })
+  }
+  self.slots.clear()
+  self.by_idx.clear()
+  self.lru_head = -1
+  self.lru_tail = -1
+  self.lru_len = 0
+  self.rt.begin_eviction_batch()
+  defer self.rt.end_eviction_batch()
+  for id in dead {
+    rt_notify_slot_evicted(id)
+  }
+}
+
+///|
+/// Returns the number of live cached slots in this memo table.
+pub fn[K, V] Memo::length(self : Memo[K, V]) -> Int32 {
+  self.slots.length()
+}

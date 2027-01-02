@@ -1,0 +1,198 @@
+///|
+const CAMBIUM_PKG : String = "graft-contrib/cambium"
+
+///|
+fn fail_plugin(
+  msg : String,
+  span~ : @elab.Span = @elab.Span::empty(),
+  note? : String,
+  suggestion? : (String, String),
+) -> @elab.ElabFail {
+  let mut d = @elab.Diag::error(msg, span~)
+  if note is Some(n) {
+    d = d.with_note(n)
+  }
+  if suggestion is Some((smsg, repl)) {
+    d = d.with_suggestion(
+      {
+        message: smsg,
+        replacement: repl,
+        span,
+        applicability: @elab.SuggestionApplicability::HasPlaceholders,
+      },
+    )
+  }
+  @elab.ElabFail::Failed(d)
+}
+
+///|
+fn raw_id(name : String) -> @elab.Ident {
+  @elab.Ident::raw(name)
+}
+
+///|
+fn trim_quote(q : @elab.Quote) -> @elab.Quote {
+  let n = q.nodes.length()
+  if n == 0 {
+    return q
+  }
+  let out : Array[@elab.QuoteNode] = []
+  for i, node in q.nodes {
+    match node {
+      Tokens(s) => {
+        let mut t = s
+        if i == 0 && t.has_prefix(" ") {
+          t = t.clamped_view(start=1, end=t.length()).to_owned()
+        }
+        if i == n - 1 && t.has_suffix(" ") {
+          t = t.clamped_view(start=0, end=t.length() - 1).to_owned()
+        }
+        if !t.is_empty() {
+          out.push(Tokens(t))
+        }
+      }
+      _ => out.push(node)
+    }
+  }
+  { nodes: out, }
+}
+
+///|
+fn vis_q(is_pub : Bool) -> @elab.Quote {
+  if is_pub {
+    @graft.quote! { pub }
+  } else {
+    @elab.Quote::empty()
+  }
+}
+
+///|
+fn handle_vis_q(is_pub : Bool) -> @elab.Quote {
+  if is_pub {
+    @graft.quote! { pub }
+  } else {
+    @graft.quote! { priv }
+  }
+}
+
+///|
+fn normalize_explicit_pkg(explicit_pkg : String?) -> String? {
+  match explicit_pkg {
+    Some(raw) => {
+      let mut s = raw.trim().to_owned()
+      if s.is_empty() {
+        return Some("")
+      }
+      if s.has_prefix("@") {
+        s = s.clamped_view(start=1, end=s.length()).to_owned()
+      }
+      if s.has_suffix(".") {
+        s = s.clamped_view(start=0, end=s.length() - 1).to_owned()
+      }
+      Some(s)
+    }
+    None => None
+  }
+}
+
+///|
+fn cambium_sym(explicit_pkg : String?, sym : String) -> @elab.Quote {
+  match explicit_pkg {
+    Some("") => { nodes: [Ident(raw_id(sym))], }
+    Some(alias_name) => {
+      let a = raw_id(alias_name)
+      let s = raw_id(sym)
+      { nodes: [Tokens("@"), Ident(a), Tokens("."), Ident(s)], }
+    }
+    None => { nodes: [Ident(@elab.Ident::pkg(CAMBIUM_PKG, sym))], }
+  }
+}
+
+///|
+fn cambium_dur(explicit_pkg : String?, dur : String) -> @elab.Quote {
+  let dur_ty = cambium_sym(explicit_pkg, "Durability")
+  let ctor = raw_id(dur)
+  @graft.quote! { $dur_ty::$ctor }
+}
+
+///|
+priv struct ItemSink {
+  items : Array[@elab.Quote]
+  is_pub : Bool
+}
+
+///|
+fn ItemSink::new(is_pub : Bool) -> ItemSink {
+  { items: [], is_pub, }
+}
+
+///|
+fn ItemSink::push(
+  self : ItemSink,
+  body : @elab.Quote,
+  doc? : String,
+  suppress_unused~ : Bool = true,
+) -> Unit {
+  let mut q = body
+  if doc is Some(d) {
+    let dq = @elab.Quote::doc(d)
+    q = @graft.quote! { $dq$q }
+  }
+  if !self.is_pub && suppress_unused {
+    q = @graft.quote! {
+      #warnings("-unused_value")
+      $q
+    }
+  }
+  self.items.push(q)
+}
+
+///|
+fn ItemSink::finish(self : ItemSink) -> @elab.Quote {
+  @elab.Quote::items(self.items)
+}
+
+///|
+fn apply_durability(
+  durabilities : Map[String, String],
+  parsed : @schema.ParsedAttr,
+  key : String,
+  label : String,
+  fallback_span : @elab.Span,
+) -> Unit raise @elab.ElabFail {
+  let span = parsed.value_span(key).unwrap_or(fallback_span)
+  for fname in parsed.get_csv(key) {
+    if !fname.is_empty() {
+      if durabilities.get(fname) is Some(prev) {
+        raise fail_plugin(
+          "conflicting or duplicate durability for field '\{fname}' ('\{prev}' vs '\{label}')",
+          span~,
+        )
+      }
+      durabilities[fname] = label
+    }
+  }
+}
+
+///|
+fn durability_ctor_name(raw : String) -> String? {
+  match raw.trim().to_owned().to_lower() {
+    "low" => Some("Low")
+    "medium" => Some("Medium")
+    "high" => Some("High")
+    _ => None
+  }
+}
+
+///|
+fn make_slot_key(
+  pkg_name : String,
+  item_name : String,
+  tag : String,
+) -> String {
+  if pkg_name.is_empty() {
+    "\{item_name}#\{tag}"
+  } else {
+    "\{pkg_name}::\{item_name}#\{tag}"
+  }
+}

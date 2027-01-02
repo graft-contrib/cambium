@@ -1,0 +1,103 @@
+///|
+test "enum_key macro synthesizes key_tag, key_variant_name, and key_digest and rejects structs/generics" {
+  let ctx = @elab.DeclCtx::mock(pkg_name="demo/compiler")
+  let ev : @elab.EnumView = {
+    name: "StageKey",
+    pkg: "demo/compiler",
+    vis: PubAll,
+    is_error: false,
+    type_params: [],
+    variants: [
+      {
+        name: "Parse",
+        fields: [],
+        tag: None,
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+      {
+        name: "Resolve",
+        fields: [
+          {
+            label: None,
+            ty: Prim(String),
+            mutable: false,
+            span: @elab.Span::empty(),
+          },
+        ],
+        tag: None,
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+      {
+        name: "Emit",
+        fields: [],
+        tag: None,
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+    ],
+    attrs: [],
+    doc: "",
+    span: @elab.Span::empty(),
+  }
+  let site = @elab.DeclSite::Attr(
+    macro_alias="cambium",
+    name="enum_key",
+    target=Enum(ev),
+    args=@elab.Syntax::empty(),
+    span=@elab.Span::empty(),
+  )
+  let ok = elab_enum_key(ctx, site)
+  let code = decl_out_debug(ok)
+  assert_true(code.contains("pub fn StageKey::key_tag"))
+  assert_true(code.contains("Parse => 0"))
+  assert_true(code.contains("Resolve(_) => 1"))
+  assert_true(code.contains("pub fn StageKey::key_variant_name"))
+  assert_true(code.contains("pub fn StageKey::key_digest"))
+
+  let bad_struct = try {
+    let _ = elab_enum_key(
+      ctx,
+      mk_struct_site(
+        "enum_key",
+        "NotEnum",
+        [
+          (
+            "rt",
+            @elab.Ty::Named(
+              { pkg: "graft-contrib/cambium", name: "Runtime", },
+              [],
+            ),
+          ),
+        ],
+      ),
+    )
+    None
+  } catch {
+    @elab.ElabFail::Failed(d) => Some(d.message)
+    _ => Some("other")
+  }
+  assert_true(bad_struct is Some(msg) && msg.contains("only applies to enums"))
+
+  let bad_opt = try {
+    let _ = elab_enum_key(
+      ctx,
+      @elab.DeclSite::Attr(
+        macro_alias="cambium",
+        name="enum_key",
+        target=Enum(ev),
+        args=@elab.Syntax::from_raw("bogus=1", kind=AttrArgs),
+        span=@elab.Span::empty(),
+      ),
+    )
+    None
+  } catch {
+    @elab.ElabFail::Failed(d) => Some(d.message)
+    _ => Some("other")
+  }
+  assert_true(bad_opt is Some(_))
+}

@@ -1,0 +1,220 @@
+///|
+test "blackbox consumer: @query entity_table, accumulator, interner, untracked, and current_revision" {
+  given _rt : @cambium.Runtime = @cambium.Runtime::new()
+  let rev0 = @query.current_revision()
+  let src : @cambium.Input[String, String] = @query.input("src")
+  let cfg : @cambium.Input[String, Bool] = @query.input_with_durability(
+    "cfg",
+    @cambium.Durability::High,
+  )
+  let acc : @cambium.Accumulator[String] = @query.accumulator("warn")
+  let ents : @cambium.EntityTable[String, Int32] = @query.entity_table("sym")
+  let intern : @cambium.Interner[String] = @query.interner()
+
+  let analyze = @query.memo(
+    "analyze",
+    file => {
+      let text = src.get_or(file, "")
+      let _ = intern.intern(file)
+      if text.is_empty() && cfg.get_or("warn_empty", true) {
+        acc.push("empty:" + file)
+      }
+      let id = ents.create(file, text.length())
+      let _ = @query.untracked(() => src.get_or("ignored", ""))
+      ents.get(id).unwrap_or(0)
+    },
+  )
+
+  let _ = src.set("f.mbt", "")
+  assert_true(@query.current_revision().as_int64() > rev0.as_int64())
+  assert_eq(analyze.get("f.mbt"), 0)
+  assert_eq(acc.accumulated(analyze, "f.mbt"), ["empty:f.mbt"])
+
+  // Editing an untracked input does not invalidate `analyze`.
+  let recomps = @query.stats().recomputations
+  let _ = src.set("ignored", "changed")
+  assert_eq(analyze.get("f.mbt"), 0)
+  assert_eq(@query.stats().recomputations, recomps)
+
+  let _ = @query.sweep()
+  let _ = @query.sweep_before(@query.current_revision())
+  let _ = @query.sweep_older_than(0L)
+  @query.clear_caches()
+  assert_eq(@query.audit_invariants(), [])
+}
+
+///|
+test "blackbox consumer: @query memo_lru, memo_fixpoint, and memo_with_recovery" {
+  given _rt : @cambium.Runtime = @cambium.Runtime::new()
+  let base : @cambium.Input[Int32, Int32] = @query.input("base")
+  let _ = base.set(1, 10)
+  let _ = base.set(2, 20)
+  let _ = base.set(3, 30)
+  let cached = @query.memo_lru("lru2", 2, k => base.get_or(k, 0) * 2)
+  assert_eq(cached.get(1), 20)
+  assert_eq(cached.get(2), 40)
+  assert_eq(cached.get(3), 60)
+  assert_eq(cached.length(), 2)
+
+  let fp_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let fp = @query.memo_fixpoint(
+    "fp",
+    _k => 0,
+    8,
+    _k => {
+      let cur = fp_ref.val.unwrap().get(())
+      if cur < 3 { cur + 1 } else { cur }
+    },
+  )
+  fp_ref.val = Some(fp)
+  assert_eq(fp.get(()), 3)
+
+  let rec_ref : Ref[@cambium.Memo[String, String]?] = { val: None, }
+  let rec = @query.memo_with_recovery(
+    "rec",
+    (k, _chain) => "fallback:" + k,
+    k => rec_ref.val.unwrap().get(k),
+  )
+  rec_ref.val = Some(rec)
+  assert_eq(rec.get("x"), "fallback:x")
+  assert_eq(@query.audit_invariants(), [])
+}
+
+///|
+#warnings("-struct_never_constructed")
+struct ExtSourceSpec {}
+
+///|
+impl @query.InputSpec for ExtSourceSpec {
+  type Key = String
+  type Value = String
+  fn input_name(_self) {
+    "ext_sources"
+  }
+  fn default_durability(_self) {
+    @cambium.Durability::Low
+  }
+  fn key_label(_self, key) {
+    key
+  }
+  fn default_value(_self) {
+    "<empty>"
+  }
+}
+
+///|
+struct ExtLenQuery {
+  sources : @cambium.Input[String, String]
+}
+
+///|
+impl @query.Query for ExtLenQuery {
+  type Key = String
+  type Output = Int32
+  fn query_name(_self) {
+    "ext_len"
+  }
+  fn lru_capacity(_self) {
+    4
+  }
+  fn compute_fn(self) {
+    file => @query.read_input_or_default(
+      ExtSourceSpec::{ },
+      self.sources,
+      file,
+    ).length()
+  }
+}
+
+///|
+struct ExtFixpointQuery {
+  target : @cambium.Input[Unit, Int32]
+  self_memo : Ref[@cambium.Memo[Unit, Int32]?]
+}
+
+///|
+impl @query.FixpointQuery for ExtFixpointQuery {
+  type Key = Unit
+  type Output = Int32
+  fn query_name(_self) {
+    "ext_fp"
+  }
+  fn initial(_self, _key) {
+    0
+  }
+  fn max_iterations(_self) {
+    12
+  }
+  fn compute_fn(self) {
+    key => {
+      let cur = self.self_memo.val.unwrap().get(key)
+      let bound = self.target.get_or((), 0)
+      if cur < bound { cur + 1 } else { cur }
+    }
+  }
+}
+
+///|
+struct ExtRecoverQuery {
+  self_memo : Ref[@cambium.Memo[String, String]?]
+}
+
+///|
+impl @query.RecoverableQuery for ExtRecoverQuery {
+  type Key = String
+  type Output = String
+  fn query_name(_self) {
+    "ext_rec"
+  }
+  fn recover(_self, key, chain) {
+    "ext_fallback:\{key}:\{chain.length()}"
+  }
+  fn compute_fn(self) {
+    key => self.self_memo.val.unwrap().get(key)
+  }
+}
+
+///|
+test "blackbox consumer: all 6 associated-type monomorph fns cross-package" {
+  given _rt : @cambium.Runtime = @cambium.Runtime::new()
+  let spec = ExtSourceSpec::{ }
+  let sources : @cambium.Input[String, String] = @query.register_input(spec)
+  assert_eq(
+    @query.read_input_or_default(spec, sources, "missing.gmbt"),
+    "<empty>",
+  )
+  assert_eq(
+    @query.describe_input_key(spec, sources, "missing.gmbt"),
+    "ext_sources[missing.gmbt]:absent",
+  )
+
+  let _ = sources.set("app.gmbt", "fn main")
+  assert_eq(@query.read_input_or_default(spec, sources, "app.gmbt"), "fn main")
+  assert_eq(
+    @query.describe_input_key(spec, sources, "app.gmbt"),
+    "ext_sources[app.gmbt]:present",
+  )
+
+  let len_memo : @cambium.Memo[String, Int32] = @query.register_query(
+    ExtLenQuery::{ sources, },
+  )
+  assert_eq(len_memo.get("app.gmbt"), 7)
+  assert_eq(len_memo.get("missing.gmbt"), 7)
+
+  let target : @cambium.Input[Unit, Int32] = @query.input("target")
+  let _ = target.set((), 3)
+  let fp_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let fp : @cambium.Memo[Unit, Int32] = @query.register_fixpoint(
+    ExtFixpointQuery::{ target, self_memo: fp_ref, },
+  )
+  fp_ref.val = Some(fp)
+  assert_eq(fp.get(()), 3)
+
+  let rec_ref : Ref[@cambium.Memo[String, String]?] = { val: None, }
+  let rec : @cambium.Memo[String, String] = @query.register_recoverable(
+    ExtRecoverQuery::{ self_memo: rec_ref, },
+  )
+  rec_ref.val = Some(rec)
+  assert_eq(rec.get("k"), "ext_fallback:k:2")
+  assert_eq(@query.audit_invariants(), [])
+}

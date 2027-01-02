@@ -1,0 +1,57 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/cambium/row"
+
+import {
+  "graft-contrib/cambium",
+}
+
+// Values
+pub fn[Inputs, Queries] sweep_all(QueryDb[Inputs, Queries], min_revision? : @cambium.Revision) -> @cambium.SweepStats raise @cambium.CambiumError
+
+// Errors
+
+// Types and methods
+type MultiMemo[Args, R]
+pub fn[Args, R] MultiMemo::evict_tupled(Self[Args, R], Args) -> Bool raise @cambium.CambiumError
+pub fn[Args, R] MultiMemo::explain_tupled(Self[Args, R], Args) -> @cambium.ExplainReport
+pub fn[Args, R] MultiMemo::get_tupled(Self[Args, R], Args) -> R raise @cambium.CambiumError
+pub fn[Args, R] MultiMemo::length(Self[Args, R]) -> Int32
+pub fn[Args, R] MultiMemo::peek_tupled(Self[Args, R], Args) -> R?
+
+pub struct QueryDb[Inputs, Queries] {
+  rt : @cambium.Runtime
+  inputs : Inputs
+  queries : Queries
+}
+pub fn[Inputs, Queries] QueryDb::inputs(Self[Inputs, Queries]) -> Inputs
+pub fn[Inputs, Queries] QueryDb::new(@cambium.Runtime, Inputs, Queries) -> Self[Inputs, Queries]
+pub fn[Inputs, Queries] QueryDb::queries(Self[Inputs, Queries]) -> Queries
+pub fn[Inputs, Queries] QueryDb::runtime(Self[Inputs, Queries]) -> @cambium.Runtime
+
+type StructKey[T]
+pub fn[T] StructKey::value(Self[T]) -> T
+pub impl[T] Eq for StructKey[T]
+pub impl[T] Hash for StructKey[T]
+
+type StructMemo[K, V]
+pub fn[K, V] StructMemo::evict(Self[K, V], K) -> Bool raise @cambium.CambiumError
+pub fn[K, V] StructMemo::explain(Self[K, V], K) -> @cambium.ExplainReport
+pub fn[K, V] StructMemo::get(Self[K, V], K) -> V raise @cambium.CambiumError
+pub fn[K, V] StructMemo::length(Self[K, V]) -> Int32
+pub fn[K, V] StructMemo::peek(Self[K, V], K) -> V?
+
+// Type aliases
+
+// Traits
+pub(open) trait InputTable {
+  fn live_entry_count(Self) -> Int32
+  fn slot_count(Self) -> Int32
+  fn clear_entries(Self) -> Unit raise @cambium.CambiumError
+}
+pub impl[K, V] InputTable for @cambium.Input[K, V]
+
+pub(open) trait QueryTable {
+  fn cached_entry_count(Self) -> Int32
+  fn clear_cached(Self) -> Unit raise @cambium.CambiumError
+}
+pub impl[K, V] QueryTable for @cambium.Memo[K, V]

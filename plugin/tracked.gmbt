@@ -1,0 +1,896 @@
+///|
+fn tracked_struct_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    "cambium::tracked",
+    keys=[
+      @schema.AttrKeySpec::new(
+        "id",
+        CsvList,
+        doc="Identity field(s) forming a position-independent entity key (`id=\"path\"` or `id=\"file,index\"`). Omit for per-query sequence disambiguation.",
+      ),
+      @schema.AttrKeySpec::new(
+        "durability",
+        Enum(choices=["low", "medium", "high"]),
+        doc="Default `Durability` for generated per-field entity tables (`low`, `medium`, or `high`).",
+      ),
+      @schema.AttrKeySpec::new(
+        "high",
+        CsvList,
+        doc="Overrides listed fields with `Durability::High`.",
+      ),
+      @schema.AttrKeySpec::new(
+        "medium",
+        CsvList,
+        doc="Overrides listed fields with `Durability::Medium`.",
+      ),
+      @schema.AttrKeySpec::new(
+        "low",
+        CsvList,
+        doc="Overrides listed fields with `Durability::Low`.",
+      ),
+      @schema.AttrKeySpec::new(
+        "handle",
+        Str,
+        doc="Custom name for the generated tracked handle struct (defaults to `<Name>Id`).",
+      ),
+      @schema.AttrKeySpec::new(
+        "pkg",
+        Str,
+        doc="Custom import alias for `graft-contrib/cambium` (defaults to `cambium`).",
+      ),
+    ],
+  )
+}
+
+///|
+fn tracked_fn_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    "cambium::tracked",
+    keys=[
+      @schema.AttrKeySpec::new(
+        "lru",
+        PosInt,
+        doc="Configures bounded `O(1)` LRU capacity on the generated memo table.",
+      ),
+      @schema.AttrKeySpec::new(
+        "no_cutoff",
+        Bool,
+        doc="Disables early cutoff equality checks on this tracked query.",
+      ),
+      @schema.AttrKeySpec::new(
+        "fixpoint",
+        Str,
+        doc="Initializer function `(Key) -> Output` enabling monotone cycle fixpoint resolution.",
+      ),
+      @schema.AttrKeySpec::new(
+        "max_iterations",
+        PosInt,
+        doc="Maximum fixpoint iterations (default `64`; valid only with `fixpoint`).",
+      ),
+      @schema.AttrKeySpec::new(
+        "recover",
+        Str,
+        doc="Fallback function `(Key, Array[String]) -> Output` invoked on cycle detection.",
+      ),
+      @schema.AttrKeySpec::new(
+        "pkg",
+        Str,
+        doc="Custom import alias for `graft-contrib/cambium` (defaults to `cambium`).",
+      ),
+    ],
+  )
+}
+
+///|
+fn tracked_ide_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    "cambium::tracked",
+    keys=[
+      @schema.AttrKeySpec::new(
+        "id",
+        CsvList,
+        doc="[struct] Identity field(s) forming a position-independent entity key.",
+      ),
+      @schema.AttrKeySpec::new(
+        "durability",
+        Enum(choices=["low", "medium", "high"]),
+        doc="[struct] Default `Durability` for generated per-field entity tables.",
+      ),
+      @schema.AttrKeySpec::new(
+        "high",
+        CsvList,
+        doc="[struct] Overrides listed fields with `Durability::High`.",
+      ),
+      @schema.AttrKeySpec::new(
+        "medium",
+        CsvList,
+        doc="[struct] Overrides listed fields with `Durability::Medium`.",
+      ),
+      @schema.AttrKeySpec::new(
+        "low",
+        CsvList,
+        doc="[struct] Overrides listed fields with `Durability::Low`.",
+      ),
+      @schema.AttrKeySpec::new(
+        "handle",
+        Str,
+        doc="[struct] Custom name for the generated tracked handle struct.",
+      ),
+      @schema.AttrKeySpec::new(
+        "lru",
+        PosInt,
+        doc="[fn] Bounded `O(1)` LRU capacity on the generated memo table.",
+      ),
+      @schema.AttrKeySpec::new(
+        "no_cutoff",
+        Bool,
+        doc="[fn] Disables early cutoff equality checks.",
+      ),
+      @schema.AttrKeySpec::new(
+        "fixpoint",
+        Str,
+        doc="[fn] Fixpoint initializer function `(Key) -> Output`.",
+      ),
+      @schema.AttrKeySpec::new(
+        "max_iterations",
+        PosInt,
+        doc="[fn] Maximum fixpoint iterations (default `64`).",
+      ),
+      @schema.AttrKeySpec::new(
+        "recover",
+        Str,
+        doc="[fn] Cycle recovery function `(Key, Array[String]) -> Output`.",
+      ),
+      @schema.AttrKeySpec::new(
+        "pkg",
+        Str,
+        doc="Custom import alias for `graft-contrib/cambium` (defaults to `cambium`).",
+      ),
+    ],
+  )
+}
+
+///|
+fn validate_tracked_struct_methods(
+  name : String,
+  handle_name : String,
+  fields : Array[@elab.FieldView],
+  span : @elab.Span,
+) -> Unit raise @elab.ElabFail {
+  let claimed : Map[String, String] = Map([])
+  for m in ["snapshot", "is_live"] {
+    claimed[m] = "lifecycle method"
+  }
+  for f in fields {
+    let tag = "field '\{f.name}'"
+    for m in [f.name, "try_\{f.name}"] {
+      match claimed.get(m) {
+        Some(prev) =>
+          raise fail_plugin(
+            "cambium::tracked on '\{name}': synthesized method '\{handle_name}::\{m}' collides between \{prev} and \{tag}",
+            span~,
+          )
+        None => claimed[m] = tag
+      }
+    }
+  }
+}
+
+///|
+fn emit_tracked_struct(
+  name : String,
+  handle_name : String,
+  is_pub : Bool,
+  explicit_pkg : String?,
+  slot_key : String,
+  disambig_tag : String,
+  fields : Array[@elab.FieldView],
+  id_fields : Array[@elab.FieldView],
+  default_dur : String,
+  field_durs : Map[String, String],
+) -> @elab.Quote {
+  let name_id = raw_id(name)
+  let handle_id = raw_id(handle_name)
+  let slot_ty = raw_id("CambiumTrackedSlot_\{name}")
+  let err_ty = raw_id("CambiumTrackedErr_\{name}")
+  let slot_fn = raw_id("__cambium_tracked_slot_\{name}")
+  let vis = vis_q(is_pub)
+  let hvis = handle_vis_q(is_pub)
+  let entity_id_ty = cambium_sym(explicit_pkg, "EntityId")
+  let entity_tbl_ty = cambium_sym(explicit_pkg, "EntityTable")
+  let rt_ty = cambium_sym(explicit_pkg, "Runtime")
+  let err_sym = cambium_sym(explicit_pkg, "CambiumError")
+  let slot_key_lit = @elab.Lit::str(slot_key)
+  let mismatch_lit = @elab.Lit::str(
+    "cambium::tracked slot mismatch for '\{name}'",
+  )
+  let name_lit = @elab.Lit::str(name)
+
+  let id_key_ty : @elab.Ty = if id_fields.is_empty() {
+    Prim(Int)
+  } else if id_fields.length() == 1 {
+    id_fields[0].ty
+  } else {
+    Tuple(id_fields.map(f => f.ty))
+  }
+  let id_key_expr : @elab.Quote = if id_fields.is_empty() {
+    let tag_lit = @elab.Lit::str(disambig_tag)
+    trim_quote(@graft.quote! { __cambium_rt.next_disambiguator($tag_lit) })
+  } else if id_fields.length() == 1 {
+    { nodes: [Ident(raw_id(id_fields[0].name))], }
+  } else {
+    let kids = id_fields.map(f => raw_id(f.name))
+    trim_quote(@graft.quote! { ($*(kids, ", ")) })
+  }
+
+  let handle_fields : Array[@elab.Quote] = []
+  let slot_fields : Array[@elab.Quote] = []
+  let slot_inits : Array[@elab.Quote] = []
+  let new_params : Array[@elab.Quote] = []
+  let create_lets : Array[@elab.Quote] = []
+  let handle_inits : Array[@elab.Quote] = []
+  let track_args : Array[@elab.Quote] = []
+  let snap_guards : Array[@elab.Quote] = []
+  let snap_fields : Array[@elab.Quote] = []
+  for f in fields {
+    let fid = raw_id(f.name)
+    let id_fid = raw_id("id_\{f.name}")
+    let ffid = raw_id("f_\{f.name}")
+    let tmp_id = raw_id("__cambium_id_\{f.name}")
+    let tmp_f = raw_id("__cambium_f_\{f.name}")
+    let fty = f.ty
+    let dur_q = cambium_dur(
+      explicit_pkg,
+      field_durs.get(f.name).unwrap_or(default_dur),
+    )
+    let fname_lit = @elab.Lit::str("\{name}.\{f.name}")
+    handle_fields.push(@graft.quote! { $id_fid : $entity_id_ty })
+    slot_fields.push(@graft.quote! { $ffid : $entity_tbl_ty[$id_key_ty, $fty] })
+    slot_inits.push(
+      @graft.quote! { $ffid: __cambium_rt.new_entity_table(name=$fname_lit, durability=$dur_q), },
+    )
+    new_params.push(@graft.quote! { $fid~ : $fty, })
+    create_lets.push(
+      @graft.quote! { let $tmp_id = __cambium_slot.$ffid.create(__cambium_key, $fid) },
+    )
+    handle_inits.push(@graft.quote! { $id_fid: $tmp_id })
+    track_args.push(@graft.quote! { $fid=self.$fid })
+    snap_guards.push(
+      @graft.quote! {
+        guard __cambium_slot.$ffid.get(self.$id_fid) is Some($tmp_f) else {
+            return None
+          }
+      },
+    )
+    snap_fields.push(@graft.quote! { $fid: $tmp_f })
+  }
+
+  let sink = ItemSink::new(is_pub)
+  sink.push(
+    @graft.quote! {
+      #derive(Compare, Eq, Hash, Debug)
+      $(hvis)struct $handle_id {
+        $*(handle_fields, "\n  ")
+      }
+    },
+    doc="Compact tracked struct handle for `\{name}` with per-field independent early cutoff.",
+  )
+  sink.push(
+    @graft.quote! {
+      priv struct $slot_ty {
+        $*(slot_fields, "\n  ")
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      priv suberror $err_ty {
+        $err_ty($slot_ty)
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      fn $slot_fn(__cambium_rt : $rt_ty) -> $slot_ty {
+        match __cambium_rt.get_or_init_slot($slot_key_lit, () => {
+          $err_ty({
+              $*(slot_inits, "\n        ")
+          })
+        }) {
+          $err_ty(__cambium_s) => __cambium_s
+          _ => abort($mismatch_lit)
+        }
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::new(
+        $*(new_params, "\n  ")
+      ) using (__cambium_rt : $rt_ty) -> $handle_id raise $err_sym {
+        let __cambium_slot = $slot_fn(__cambium_rt)
+        let __cambium_key : $id_key_ty = $id_key_expr
+        $*(create_lets, "\n  ")
+        { $*(handle_inits, ", ") }
+      }
+    },
+    doc="Creates or updates a tracked `\{name}` in ambient `Runtime`, preserving per-field `changed_at` on unchanged fields.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::track(
+        self : $name_id,
+      ) using (__cambium_rt : $rt_ty) -> $handle_id raise $err_sym {
+        $name_id::new($*(track_args, ", "))
+      }
+    },
+    doc="Tracks `self` inside ambient `Runtime`, returning its stable `\{handle_name}` handle.",
+  )
+  for f in fields {
+    let fid = raw_id(f.name)
+    let try_fid = raw_id("try_\{f.name}")
+    let ffid = raw_id("f_\{f.name}")
+    let id_fid = raw_id("id_\{f.name}")
+    let fty = f.ty
+    let field_lit = @elab.Lit::str(f.name)
+    sink.push(
+      @graft.quote! {
+        $(vis)fn $handle_id::$try_fid(
+          self : $handle_id,
+        ) using (__cambium_rt : $rt_ty) -> $fty? {
+          $slot_fn(__cambium_rt).$ffid.get(self.$id_fid)
+        }
+      },
+      doc="Reads field `\{f.name}` of tracked `\{name}`, recording a dependency solely on this field.",
+    )
+    sink.push(
+      @graft.quote! {
+        $(vis)fn $handle_id::$fid(
+          self : $handle_id,
+        ) using (__cambium_rt : $rt_ty) -> $fty {
+          match $slot_fn(__cambium_rt).$ffid.get(self.$id_fid) {
+            Some(__cambium_v) => __cambium_v
+            None => abort("cambium::tracked " + $name_lit + "." + $field_lit + " has been tombstoned")
+          }
+        }
+      },
+      doc="Reads field `\{f.name}` of tracked `\{name}`, recording a dependency solely on this field.",
+    )
+  }
+
+  let first_ffid = raw_id("f_\{fields[0].name}")
+  let first_id_fid = raw_id("id_\{fields[0].name}")
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $handle_id::is_live(
+        self : $handle_id,
+      ) using (__cambium_rt : $rt_ty) -> Bool {
+        $slot_fn(__cambium_rt).$first_ffid.is_live(self.$first_id_fid)
+      }
+    },
+    doc="Returns `true` while this tracked `\{name}` entity is live (not tombstoned).",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $handle_id::snapshot(
+        self : $handle_id,
+      ) using (__cambium_rt : $rt_ty) -> $name_id? {
+        let __cambium_slot = $slot_fn(__cambium_rt)
+        $*(snap_guards, "\n  ")
+        Some({ $*(snap_fields, ", ") })
+      }
+    },
+    doc="Reads all fields of this tracked `\{name}` into a snapshot struct, returning `None` if tombstoned.",
+  )
+
+  sink.finish()
+}
+
+///|
+fn elab_tracked_struct(
+  ctx : @elab.DeclCtx,
+  sv : @elab.StructView,
+  args : @elab.Syntax,
+  span : @elab.Span,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  if !sv.type_params.is_empty() {
+    raise fail_plugin(
+      "cambium::tracked struct '\{sv.name}' must be non-generic (found \{sv.type_params.length()} type parameter(s))",
+      span~,
+    )
+  }
+  if sv.fields.is_empty() {
+    raise fail_plugin(
+      "cambium::tracked struct '\{sv.name}' must declare at least one field",
+      span~,
+    )
+  }
+  let parsed = tracked_struct_schema().parse(args, fields=sv.fields)
+  let default_dur = match parsed.get_str("durability") {
+    Some(raw) =>
+      match durability_ctor_name(raw) {
+        Some(c) => c
+        None =>
+          raise fail_plugin(
+            "cambium::tracked on '\{sv.name}': invalid durability '\{raw}' (expected low, medium, or high)",
+            span~,
+          )
+      }
+    None => "Low"
+  }
+  let field_durs : Map[String, String] = Map([])
+  for pair in [("high", "High"), ("medium", "Medium"), ("low", "Low")] {
+    apply_durability(field_durs, parsed, pair.0, pair.1, span)
+  }
+  let field_map : Map[String, @elab.FieldView] = Map([])
+  for f in sv.fields {
+    field_map[f.name] = f
+  }
+  for pair in field_durs.to_array() {
+    if !field_map.contains(pair.0) {
+      raise fail_plugin(
+        "cambium::tracked on '\{sv.name}': durability option references unknown field '\{pair.0}'",
+        span~,
+      )
+    }
+  }
+  let id_fields : Array[@elab.FieldView] = []
+  let seen_ids : Map[String, Bool] = Map([])
+  for id_name in parsed.get_csv("id") {
+    if id_name.is_empty() {
+      continue
+    }
+    if seen_ids.contains(id_name) {
+      raise fail_plugin(
+        "cambium::tracked on '\{sv.name}': duplicate id field '\{id_name}'",
+        span~,
+      )
+    }
+    match field_map.get(id_name) {
+      Some(f) => {
+        seen_ids[id_name] = true
+        id_fields.push(f)
+      }
+      None =>
+        raise fail_plugin(
+          "cambium::tracked on '\{sv.name}': id option references unknown field '\{id_name}'",
+          span~,
+        )
+    }
+  }
+  let handle_name = match parsed.get_str("handle") {
+    Some(h) if !h.trim().is_empty() => h.trim().to_owned()
+    _ => "\{sv.name}Id"
+  }
+  if handle_name == sv.name {
+    raise fail_plugin(
+      "cambium::tracked on '\{sv.name}': handle name '\{handle_name}' collides with the struct name",
+      span~,
+    )
+  }
+  validate_tracked_struct_methods(sv.name, handle_name, sv.fields, span)
+  let pkg_name = ctx.query().pkg_name()
+  let explicit_pkg = normalize_explicit_pkg(parsed.get_str("pkg"))
+  let slot_key = make_slot_key(pkg_name, sv.name, "tracked")
+  let disambig_tag = make_slot_key(pkg_name, sv.name, "disambig")
+  let quote = emit_tracked_struct(
+    sv.name,
+    handle_name,
+    sv.vis.is_pub(),
+    explicit_pkg,
+    slot_key,
+    disambig_tag,
+    sv.fields,
+    id_fields,
+    default_dur,
+    field_durs,
+  )
+  parsed.record_ide(ctx, target=Struct(sv))
+  let detail = "tracked struct(\{sv.name} -> \{handle_name}, \{sv.fields.length()} field(s))"
+  @elab.DeclOut::items(quote, detail~)
+}
+
+///|
+fn is_runtime_ty(ty : @elab.Ty) -> Bool {
+  match ty {
+    Named(tref, args) => tref.name == "Runtime" && args.is_empty()
+    _ => false
+  }
+}
+
+///|
+fn validate_tracked_fn_sig(sig : @elab.FnSigView, span : @elab.Span) -> (
+  Array[@elab.FnParamView],
+  String,
+) raise @elab.ElabFail {
+  let fn_name = sig.name
+  if !sig.type_params.is_empty() {
+    raise fail_plugin(
+      "cambium::tracked fn '\{fn_name}' must be non-generic",
+      span~,
+    )
+  }
+  if sig.owner is Some(owner) {
+    raise fail_plugin(
+      "cambium::tracked on '\{owner}::\{fn_name}' only supports free functions, not methods",
+      span~,
+    )
+  }
+  let regular_params : Array[@elab.FnParamView] = []
+  let using_params : Array[@elab.FnParamView] = []
+  for p in sig.params {
+    if p.is_using {
+      using_params.push(p)
+    } else {
+      match p.style {
+        Positional => ()
+        Labelled | Optional =>
+          raise fail_plugin(
+            "cambium::tracked fn '\{fn_name}': labeled or optional parameter '\{p.name}' is not supported as a memo key (use positional parameters)",
+            span=p.span,
+          )
+        Defaulted(_) =>
+          raise fail_plugin(
+            "cambium::tracked fn '\{fn_name}': default parameter values are not supported on memo keys",
+            span=p.span,
+          )
+      }
+      if p.ty is Error {
+        raise fail_plugin(
+          "cambium::tracked fn '\{fn_name}': parameter '\{p.name}' must have an explicit type annotation `name : Type`",
+          span=p.span,
+        )
+      }
+      regular_params.push(p)
+    }
+  }
+  if using_params.is_empty() {
+    raise fail_plugin(
+      "cambium::tracked fn '\{fn_name}' must declare `using (rt : @cambium.Runtime)` to keep its signature honest",
+      span~,
+    )
+  }
+  if using_params.length() != 1 {
+    raise fail_plugin(
+      "cambium::tracked fn '\{fn_name}': `using (...)` must declare exactly one `@cambium.Runtime` capability (found \{using_params.length()})",
+      span~,
+    )
+  }
+  let up = using_params[0]
+  if up.name.is_empty() || up.name == "_" {
+    raise fail_plugin(
+      "cambium::tracked fn '\{fn_name}': `using` Runtime capability must have a concrete binding name (e.g. `using (rt : @cambium.Runtime)`)",
+      span=up.span,
+    )
+  }
+  if !is_runtime_ty(up.ty) {
+    raise fail_plugin(
+      "cambium::tracked fn '\{fn_name}': `using` capability must have type `Runtime` (got '\{up.ty.to_source()}')",
+      span=up.span,
+    )
+  }
+  if sig.ret_ty is Error {
+    raise fail_plugin(
+      "cambium::tracked fn '\{fn_name}' must declare an explicit return type `-> Type raise @cambium.CambiumError`",
+      span~,
+    )
+  }
+  if sig.err is NoRaise {
+    raise fail_plugin(
+      "cambium::tracked fn '\{fn_name}' must declare `raise @cambium.CambiumError` on its signature",
+      span~,
+    )
+  }
+  (regular_params, up.name)
+}
+
+///|
+fn sig_params_q(params : Array[@elab.FnParamView]) -> @elab.Quote {
+  if params.is_empty() {
+    return @elab.Quote::empty()
+  }
+  let parts : Array[@elab.Quote] = []
+  for p in params {
+    let pid = raw_id(p.name)
+    let pty = p.ty
+    parts.push(trim_quote(@graft.quote! { $pid : $pty }))
+  }
+  trim_quote(@graft.quote! { $*(parts, ", ") })
+}
+
+///|
+fn pack_key_q(params : Array[@elab.FnParamView]) -> @elab.Quote {
+  if params.is_empty() {
+    { nodes: [Tokens("()")], }
+  } else if params.length() == 1 {
+    { nodes: [Ident(raw_id(params[0].name))], }
+  } else {
+    let pids = params.map(p => raw_id(p.name))
+    trim_quote(@graft.quote! { ($*(pids, ", ")) })
+  }
+}
+
+///|
+fn fn_path_syntax(path : String) -> @elab.Syntax {
+  let trimmed = path.trim().to_owned()
+  @elab.Syntax::from_raw(
+    trimmed,
+    kind=Expr,
+    span=@elab.Span::new(Empty, 0, trimmed.length()),
+  )
+}
+
+///|
+fn emit_tracked_fn_decls(
+  sig : @elab.FnSigView,
+  params : Array[@elab.FnParamView],
+  explicit_pkg : String?,
+  slot_key : String,
+  lru_cap : Int?,
+  no_cutoff : Bool,
+  fixpoint_init : String?,
+  max_iterations : Int,
+  recover_fn : String?,
+) -> @elab.Quote {
+  let query_name = sig.name
+  let query_id = raw_id(query_name)
+  let is_pub = sig.vis.is_pub()
+  let err_ty = raw_id("CambiumMemoErr_\{query_name}")
+  let slot_fn = raw_id("__cambium_memo_slot_\{query_name}")
+  let peek_id = raw_id("peek_\{query_name}")
+  let explain_id = raw_id("explain_\{query_name}")
+  let evict_id = raw_id("evict_\{query_name}")
+  let memo_fn_id = raw_id("\{query_name}_memo")
+  let vis = vis_q(is_pub)
+  let memo_ty = cambium_sym(explicit_pkg, "Memo")
+  let rt_ty = cambium_sym(explicit_pkg, "Runtime")
+  let explain_ty = cambium_sym(explicit_pkg, "ExplainReport")
+  let err_sym = cambium_sym(explicit_pkg, "CambiumError")
+  let ret_ty = sig.ret_ty
+  let slot_key_lit = @elab.Lit::str(slot_key)
+  let query_name_lit = @elab.Lit::str(query_name)
+  let mismatch_lit = @elab.Lit::str(
+    "cambium::tracked slot mismatch for '\{query_name}'",
+  )
+  let sig_params = sig_params_q(params)
+  let pack_key = pack_key_q(params)
+
+  let key_ty : @elab.Ty = if params.is_empty() {
+    Prim(Unit)
+  } else if params.length() == 1 {
+    params[0].ty
+  } else {
+    Tuple(params.map(p => p.ty))
+  }
+
+  let call_args : Array[@elab.Quote] = []
+  if params.length() == 1 {
+    call_args.push({ nodes: [Ident(raw_id("__cambium_k"))], })
+  } else if params.length() > 1 {
+    for idx in 0..<params.length() {
+      call_args.push(
+        {
+          nodes: [
+            Ident(raw_id("__cambium_k")),
+            Tokens("."),
+            Lit(@elab.Lit::int(idx)),
+          ],
+        },
+      )
+    }
+  }
+
+  let compute_fn = @graft.quote! {
+    (__cambium_k : $key_ty) => {
+          given __cambium_given_rt : $rt_ty = __cambium_rt
+          __cambium_rt.with_raw_compute($slot_key_lit, () => $query_id($*(call_args, ", ")))
+        }
+  }
+
+  let lru_arg = match lru_cap {
+    Some(cap) => {
+      let cap_lit = @elab.Lit::int(cap)
+      @graft.quote! { , lru_capacity=$cap_lit }
+    }
+    None => @elab.Quote::empty()
+  }
+
+  let new_memo_call = match fixpoint_init {
+    Some(init_fn) => {
+      let init_stx = fn_path_syntax(init_fn)
+      let max_lit = @elab.Lit::int(max_iterations)
+      @graft.quote! { __cambium_rt.new_memo_fixpoint(name=$query_name_lit$lru_arg, initial=$init_stx, max_iterations=$max_lit, $compute_fn) }
+    }
+    None =>
+      match recover_fn {
+        Some(rec_fn) => {
+          let rec_stx = fn_path_syntax(rec_fn)
+          @graft.quote! { __cambium_rt.new_memo_with_recovery(name=$query_name_lit$lru_arg, recover=$rec_stx, $compute_fn) }
+        }
+        None =>
+          if no_cutoff {
+            @graft.quote! { __cambium_rt.new_memo_no_cutoff(name=$query_name_lit$lru_arg, $compute_fn) }
+          } else {
+            @graft.quote! { __cambium_rt.new_memo(name=$query_name_lit$lru_arg, $compute_fn) }
+          }
+      }
+  }
+
+  let sink = ItemSink::new(is_pub)
+  sink.push(
+    @graft.quote! {
+      priv suberror $err_ty {
+        $err_ty($memo_ty[$key_ty, $ret_ty])
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      fn $slot_fn(__cambium_rt : $rt_ty) -> $memo_ty[$key_ty, $ret_ty] {
+        match __cambium_rt.get_or_init_slot($slot_key_lit, () => {
+          $err_ty($new_memo_call)
+        }) {
+          $err_ty(__cambium_m) => __cambium_m
+          _ => abort($mismatch_lit)
+        }
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $peek_id($sig_params) using (__cambium_rt : $rt_ty) -> $ret_ty? {
+        $slot_fn(__cambium_rt).peek($pack_key)
+      }
+    },
+    doc="Peeks at the cached result of `\{query_name}` without recomputing or recording a dependency.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $explain_id($sig_params) using (__cambium_rt : $rt_ty) -> $explain_ty {
+        $slot_fn(__cambium_rt).explain($pack_key)
+      }
+    },
+    doc="Explains why `\{query_name}` is cached or stale in ambient `Runtime`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $evict_id($sig_params) using (__cambium_rt : $rt_ty) -> Bool raise $err_sym {
+        $slot_fn(__cambium_rt).evict($pack_key)
+      }
+    },
+    doc="Evicts the cached entry of `\{query_name}` in ambient `Runtime`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $memo_fn_id() using (__cambium_rt : $rt_ty) -> $memo_ty[$key_ty, $ret_ty] {
+        $slot_fn(__cambium_rt)
+      }
+    },
+    doc="Returns the underlying `Memo` table handle for `\{query_name}` (e.g. for `Accumulator::accumulated`).",
+  )
+
+  sink.finish()
+}
+
+///|
+fn elab_tracked_fn_decl(
+  ctx : @elab.DeclCtx,
+  sig : @elab.FnSigView,
+  args : @elab.Syntax,
+  span : @elab.Span,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (params, _using_rt_name) = validate_tracked_fn_sig(sig, span)
+  let parsed = tracked_fn_schema().parse(args)
+  let query_name = sig.name
+  let lru_cap = parsed.get_int("lru")
+  let no_cutoff = parsed.get_bool("no_cutoff").unwrap_or(false)
+  let fixpoint_init = parsed.get_str("fixpoint")
+  let max_iters_opt = parsed.get_int("max_iterations")
+  let recover_fn = parsed.get_str("recover")
+
+  if fixpoint_init is Some(_) && no_cutoff {
+    raise fail_plugin(
+      "cambium::tracked on '\{query_name}': cannot combine `fixpoint` with `no_cutoff`",
+      span~,
+    )
+  }
+  if fixpoint_init is Some(_) && recover_fn is Some(_) {
+    raise fail_plugin(
+      "cambium::tracked on '\{query_name}': cannot combine `fixpoint` with `recover`",
+      span~,
+    )
+  }
+  if recover_fn is Some(_) && no_cutoff {
+    raise fail_plugin(
+      "cambium::tracked on '\{query_name}': cannot combine `recover` with `no_cutoff`",
+      span~,
+    )
+  }
+  if max_iters_opt is Some(_) && fixpoint_init is None {
+    raise fail_plugin(
+      "cambium::tracked on '\{query_name}': `max_iterations` is only valid with `fixpoint`",
+      span~,
+    )
+  }
+
+  let pkg_name = ctx.query().pkg_name()
+  let explicit_pkg = normalize_explicit_pkg(parsed.get_str("pkg"))
+  let slot_key = make_slot_key(pkg_name, query_name, "memo")
+  let quote = emit_tracked_fn_decls(
+    sig,
+    params,
+    explicit_pkg,
+    slot_key,
+    lru_cap,
+    no_cutoff,
+    fixpoint_init,
+    max_iters_opt.unwrap_or(64),
+    recover_fn,
+  )
+  parsed.record_ide(ctx, target=Fn(sig))
+  let detail = "tracked fn(\{query_name}, \{params.length()} param(s))"
+  @elab.DeclOut::items(quote, detail~)
+}
+
+///|
+/// Pass-1b declaration elaborator for `#@cambium.tracked(...)`:
+/// - On a `struct`: emits per-field tracked handle, `EntityTable` slot, constructors, and getters.
+/// - On a `fn`: reads `FnSigView` only (zero body reads) and emits `peek_*`,
+///   `explain_*`, `evict_*`, `*_memo`, and the lazy `Memo` slot invoking
+///   `with_raw_compute`.
+#graft.decl_elab("tracked")
+pub fn elab_tracked(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  match site {
+    Attr(target=Fn(sig), args~, span~, ..) =>
+      elab_tracked_fn_decl(ctx, sig, args, span)
+    Attr(target=Struct(sv), args~, span~, ..) =>
+      elab_tracked_struct(ctx, sv, args, span)
+    Attr(span~, ..) =>
+      raise fail_plugin(
+        "cambium::tracked only applies to `struct` or `fn` declarations",
+        span~,
+      )
+    _ =>
+      raise fail_plugin(
+        "cambium::tracked only applies to `struct` or `fn` declarations",
+      )
+  }
+}
+
+///|
+/// Pass-4 body elaborator for `#@cambium.tracked(...)` on `fn`: wraps the
+/// function body in a one-shot `take_raw_compute` bypass so direct calls route
+/// through the lazy `Memo` slot while `with_raw_compute` executes the original
+/// body verbatim without extracting a sibling helper.
+#graft.body_elab("tracked")
+pub fn body_tracked(
+  ctx : @elab.TermCtx,
+  site : @elab.BodySite,
+) -> @elab.BodyOut raise @elab.ElabFail {
+  let sig = site.fn_sig
+  let (params, using_rt_name) = validate_tracked_fn_sig(sig, site.span)
+  let pkg_name = ctx.query().pkg_name()
+  let slot_key = make_slot_key(pkg_name, sig.name, "memo")
+  let rt_id = raw_id(using_rt_name)
+  let slot_key_lit = @elab.Lit::str(slot_key)
+  let slot_fn_id = raw_id("__cambium_memo_slot_\{sig.name}")
+  let pack_key = pack_key_q(params)
+  let body = site.body
+  @elab.BodyOut::Replace(
+    @graft.quote! { if $rt_id.take_raw_compute($slot_key_lit) $body else { $slot_fn_id($rt_id).get($pack_key) } },
+  )
+}
+
+///|
+/// Cursor-time LSP completions, hovers, and semantic tokens for `#@cambium.tracked(...)`.
+#graft.ide_elab("tracked")
+pub fn ide_tracked(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  match site.target_decl {
+    Some(Fn(_)) => tracked_fn_schema().ide(ctx, site)
+    Some(Struct(_)) => tracked_struct_schema().ide(ctx, site)
+    _ => tracked_ide_schema().ide(ctx, site)
+  }
+}

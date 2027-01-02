@@ -1,0 +1,1939 @@
+///|
+fn dur_low() -> @cambium.Durability {
+  .Low
+}
+
+///|
+fn dur_high() -> @cambium.Durability {
+  .High
+}
+
+///|
+fn assert_rt_clean() using (rt : @cambium.Runtime) -> Unit raise {
+  assert_eq(rt.audit_invariants(), [])
+}
+
+///|
+fn catch_cambium_err(
+  f : () -> Unit raise @cambium.CambiumError,
+) -> @cambium.CambiumError? {
+  try {
+    f()
+    None
+  } catch {
+    e => Some(e)
+  }
+}
+
+///|
+test "basic caching, unchanged input, and missing key tracking" {
+  let rt = @cambium.Runtime::new()
+  let inp : @cambium.Input[String, Int32] = rt.new_input(name="nums")
+  let mut calls = 0
+  let doubled = rt.new_memo(
+    name="doubled",
+    k => {
+      calls += 1
+      inp.get_or(k, 10) * 2
+    },
+  )
+  assert_eq(doubled.get("a"), 20)
+  assert_eq(calls, 1)
+  assert_eq(doubled.get("a"), 20)
+  assert_eq(calls, 1)
+  assert_eq(rt.stats().cache_hits, 1)
+
+  // Inserting previously missing key must invalidate.
+  assert_true(inp.set("a", 5))
+  assert_eq(doubled.get("a"), 10)
+  assert_eq(calls, 2)
+  assert_true(inp.contains("a"))
+  assert_false(inp.contains("missing"))
+
+  // Unchanged set must NOT bump revision.
+  let r_before = rt.revision()
+  assert_false(inp.set("a", 5))
+  assert_eq(rt.revision(), r_before)
+  assert_eq(doubled.get("a"), 10)
+  assert_eq(calls, 2)
+}
+
+///|
+test "early cutoff stops downstream recomputation" {
+  let rt = @cambium.Runtime::new()
+  let source : @cambium.Input[String, String] = rt.new_input(name="source")
+  let mut parse_calls = 0
+  let mut downstream_calls = 0
+  let stripped = rt.new_memo(
+    name="stripped",
+    path => {
+      parse_calls += 1
+      let raw = source.get_or(path, "")
+      match raw.find("//") {
+        Some(idx) =>
+          raw.clamped_view(start=0, end=idx).to_owned().trim().to_owned()
+        None => raw.trim().to_owned()
+      }
+    },
+  )
+  let compiled = rt.new_memo(
+    name="compiled",
+    path => {
+      downstream_calls += 1
+      "OUT:" + stripped.get(path)
+    },
+  )
+  let _ = source.set("a.kdl", "port 8080 // first")
+  assert_eq(compiled.get("a.kdl"), "OUT:port 8080")
+  assert_eq(parse_calls, 1)
+  assert_eq(downstream_calls, 1)
+
+  // Edit comment only -> stripped recomputes, early-cutoffs, compiled stays cached.
+  let _ = source.set("a.kdl", "port 8080 // updated comment")
+  assert_eq(compiled.get("a.kdl"), "OUT:port 8080")
+  assert_eq(parse_calls, 2)
+  assert_eq(downstream_calls, 1)
+  assert_true(rt.stats().early_cutoffs >= 1)
+
+  // Edit semantic value -> both recompute.
+  let _ = source.set("a.kdl", "port 9090 // changed")
+  assert_eq(compiled.get("a.kdl"), "OUT:port 9090")
+  assert_eq(parse_calls, 3)
+  assert_eq(downstream_calls, 2)
+}
+
+///|
+test "durability skips high-durability queries on low edits and respects downgrade" {
+  let rt = @cambium.Runtime::new()
+  let stdlib : @cambium.Input[String, Int32] = rt.new_input(
+    name="stdlib",
+    durability=dur_high(),
+  )
+  let user : @cambium.Input[String, Int32] = rt.new_input(
+    name="user",
+    durability=dur_low(),
+  )
+  let mut std_calls = 0
+  let std_q = rt.new_memo(
+    name="std_q",
+    k => {
+      std_calls += 1
+      stdlib.get_or(k, 1) * 100
+    },
+  )
+  let user_q = rt.new_memo(
+    name="user_q",
+    k => { user.get_or(k, 1) + std_q.get("core") },
+  )
+  let _ = stdlib.set("core", 2)
+  let _ = user.set("main", 3)
+  assert_eq(user_q.get("main"), 203)
+  assert_eq(std_calls, 1)
+
+  rt.reset_stats()
+  let _ = user.set("main", 7)
+  assert_eq(user_q.get("main"), 207)
+  assert_eq(std_calls, 1)
+  assert_true(rt.stats().durability_skips >= 1)
+
+  let _ = stdlib.set("core", 5)
+  assert_eq(user_q.get("main"), 507)
+  assert_eq(std_calls, 2)
+
+  // Downgrading a High input to Low must still invalidate High-durability query.
+  let _ = stdlib.set("core", 9, durability=dur_low())
+  assert_eq(std_q.get("core"), 900)
+  assert_eq(std_calls, 3)
+}
+
+///|
+test "dynamic dependency switching avoids evaluating stale branch" {
+  let rt = @cambium.Runtime::new()
+  let flag : @cambium.Input[Unit, Bool] = rt.new_input(name="flag")
+  let left : @cambium.Input[Unit, Int32] = rt.new_input(name="left")
+  let right : @cambium.Input[Unit, Int32] = rt.new_input(name="right")
+  let mut left_calls = 0
+  let mut right_calls = 0
+  let left_q = rt.new_memo(
+    name="left_q",
+    _ => {
+      left_calls += 1
+      left.get_or((), 0)
+    },
+  )
+  let right_q = rt.new_memo(
+    name="right_q",
+    _ => {
+      right_calls += 1
+      right.get_or((), 0)
+    },
+  )
+  let chosen = rt.new_memo(
+    name="chosen",
+    _ => {
+      if flag.get_or((), true) {
+        left_q.get(())
+      } else {
+        right_q.get(())
+      }
+    },
+  )
+  let _ = flag.set((), true)
+  let _ = left.set((), 1)
+  let _ = right.set((), 10)
+  assert_eq(chosen.get(()), 1)
+  assert_eq(left_calls, 1)
+  assert_eq(right_calls, 0)
+
+  let _ = flag.set((), false)
+  assert_eq(chosen.get(()), 10)
+  assert_eq(right_calls, 1)
+  let _ = left.set((), 999)
+  assert_eq(chosen.get(()), 10)
+  assert_eq(left_calls, 1)
+}
+
+///|
+test "cycle detection reports chain including verification-phase new cycles" {
+  let rt = @cambium.Runtime::new()
+  let self_ref : Ref[@cambium.Memo[String, Int32]?] = { val: None, }
+  let q = rt.new_memo(
+    name="node",
+    k => {
+      let m = self_ref.val.unwrap()
+      if k == "a" {
+        m.get("b")
+      } else if k == "b" {
+        m.get("c")
+      } else if k == "c" { m.get("a") } else { 42 }
+    },
+  )
+  self_ref.val = Some(q)
+  let err_opt = catch_cambium_err(
+    () => {
+      let _ = q.get("a")
+    },
+  )
+  match err_opt {
+    Some(@cambium.Cycle(chain)) => assert_eq(chain.length(), 4)
+    other => fail("expected Cycle, got \{Debug::to_repr(other)}")
+  }
+  assert_false(rt.is_in_query())
+  assert_eq(q.get("ok"), 42)
+
+  // Newly formed cycle during deep verification of cached A -> B:
+  let edge_b_to_a : @cambium.Input[Unit, Bool] = rt.new_input(name="edge")
+  let a_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let b_q = rt.new_memo(
+    name="B",
+    _ => {
+      if edge_b_to_a.get_or((), false) {
+        a_ref.val.unwrap().get(())
+      } else {
+        7
+      }
+    },
+  )
+  let a_q = rt.new_memo(name="A", _ => b_q.get(()) + 1)
+  a_ref.val = Some(a_q)
+  let _ = edge_b_to_a.set((), false)
+  assert_eq(a_q.get(()), 8)
+
+  // Flip B to call A: verifying A pushes Verifying frame so B catches A.
+  let _ = edge_b_to_a.set((), true)
+  let verr = catch_cambium_err(
+    () => {
+      let _ = a_q.get(())
+    },
+  )
+  match verr {
+    Some(@cambium.Cycle(chain)) => assert_eq(chain.length(), 3)
+    other =>
+      fail("expected verification-phase Cycle, got \{Debug::to_repr(other)}")
+  }
+  assert_false(rt.is_in_query())
+  let _ = edge_b_to_a.set((), false)
+  assert_eq(a_q.get(()), 8)
+}
+
+///|
+test "cycle recovery fallback and fixpoint iteration convergence / limit" {
+  let rt = @cambium.Runtime::new()
+  let cycle_ref : Ref[@cambium.Memo[String, Int32]?] = { val: None, }
+  let rec_q = rt.new_memo_with_recovery(
+    name="rec",
+    recover=(_k, _chain) => -1,
+    k => {
+      let m = cycle_ref.val.unwrap()
+      if k == "a" {
+        m.get("b")
+      } else {
+        m.get("a")
+      }
+    },
+  )
+  cycle_ref.val = Some(rec_q)
+  assert_eq(rec_q.get("a"), -1)
+  assert_true(rt.stats().cycle_recoveries >= 1)
+
+  // Fixpoint convergence: f(x) = min(base, f(x) + 1), starting from 0 -> converges to base.
+  let base : @cambium.Input[Unit, Int32] = rt.new_input(name="base")
+  let _ = base.set((), 3)
+  let fp_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let fp_q = rt.new_memo_fixpoint(
+    name="fp",
+    initial=_ => 0,
+    max_iterations=16,
+    _ => {
+      let target = base.get_or((), 0)
+      let prev = fp_ref.val.unwrap().get(())
+      if prev < target {
+        prev + 1
+      } else {
+        prev
+      }
+    },
+  )
+  fp_ref.val = Some(fp_q)
+  assert_eq(fp_q.get(()), 3)
+  assert_true(rt.stats().fixpoint_iterations >= 4)
+
+  // Changing base above max_iterations raises FixpointLimitExceeded.
+  let bad_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let bad_fp = rt.new_memo_fixpoint(
+    name="bad_fp",
+    initial=_ => 0,
+    max_iterations=3,
+    _ => bad_ref.val.unwrap().get(()) + 1,
+  )
+  bad_ref.val = Some(bad_fp)
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = bad_fp.get(())
+      },
+    ) is Some(@cambium.FixpointLimitExceeded(_, 3)),
+  )
+  assert_false(rt.is_in_query())
+}
+
+///|
+test "cooperative cancellation rolls back memo and accumulator state" {
+  let rt = @cambium.Runtime::new()
+  let tok = @cambium.CancelToken::new()
+  rt.set_cancel_token(tok)
+  let inp : @cambium.Input[String, Int32] = rt.new_input(name="inp")
+  let acc : @cambium.Accumulator[String] = rt.new_accumulator(name="diags")
+  let _ = inp.set("x", 10)
+  let q = rt.new_memo(
+    name="q",
+    k => {
+      let v = inp.get_or(k, 0)
+      acc.push("partial:\{v}")
+      if v == 10 {
+        tok.cancel()
+        rt.check_cancelled()
+      }
+      acc.push("done:\{v}")
+      v * 2
+    },
+  )
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = q.get("x")
+      },
+    ) is Some(@cambium.Cancelled),
+  )
+  assert_false(rt.is_in_query())
+  assert_eq(rt.stats().cancellations, 1)
+
+  // Reset token and rerun -> no stale "partial:10" leaked from cancelled run.
+  tok.reset()
+  let _ = inp.set("x", 20)
+  assert_eq(q.get("x"), 40)
+  let diags = acc.accumulated(q, "x")
+  assert_eq(diags, ["partial:20", "done:20"])
+}
+
+///|
+test "mutation during query raises MutationDuringQuery and recovers" {
+  let rt = @cambium.Runtime::new()
+  let inp : @cambium.Input[String, Int32] = rt.new_input(name="inp")
+  let bad = rt.new_memo(
+    name="bad",
+    k => {
+      let _ = inp.set(k, 123)
+      1
+    },
+  )
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = bad.get("x")
+      },
+    ) is Some(@cambium.MutationDuringQuery(_)),
+  )
+  assert_false(rt.is_in_query())
+  assert_true(inp.set("x", 99))
+}
+
+///|
+test "interner deduplicates, round-trips, and supports try_lookup" {
+  let rt = @cambium.Runtime::new()
+  let interns : @cambium.Interner[String] = rt.new_interner()
+  let other : @cambium.Interner[String] = rt.new_interner()
+  let a = interns.intern("hello")
+  let b = interns.intern("world")
+  let a2 = interns.intern("hello")
+  assert_eq(a, a2)
+  assert_true(a != b)
+  assert_eq(interns.length(), 2)
+  assert_eq(interns.lookup(a), "hello")
+  assert_eq(interns.try_lookup(b), Some("world"))
+  assert_eq(other.try_lookup(a), None)
+}
+
+///|
+test "scoped accumulator prevents cross-file false invalidation and handles early cutoff" {
+  let rt = @cambium.Runtime::new()
+  let inp : @cambium.Input[String, Int32] = rt.new_input(name="vals")
+  let diags : @cambium.Accumulator[String] = rt.new_accumulator(name="diags")
+  let mut report_b_calls = 0
+
+  let check = rt.new_memo(
+    name="check",
+    k => {
+      let v = inp.get_or(k, 0)
+      if v < 0 {
+        diags.push("neg:\{k}:\{v}")
+      }
+      // Always returns 0 -> triggers early cutoff even when diagnostic changes.
+      0
+    },
+  )
+  let report_a = rt.new_memo(
+    name="report_a",
+    _ => diags.accumulated(check, "a"),
+  )
+  let report_b = rt.new_memo(
+    name="report_b",
+    _ => {
+      report_b_calls += 1
+      diags.accumulated(check, "b")
+    },
+  )
+
+  let _ = inp.set("a", -1)
+  let _ = inp.set("b", 1)
+  assert_eq(report_a.get(()), ["neg:a:-1"])
+  assert_eq(report_b.get(()), [])
+  assert_eq(report_b_calls, 1)
+
+  // Editing "a"'s diagnostic updates report_a even though check("a") early-cutoffs,
+  // AND must NOT invalidate report_b.
+  let _ = inp.set("a", -2)
+  assert_eq(report_a.get(()), ["neg:a:-2"])
+  assert_eq(report_b.get(()), [])
+  assert_eq(report_b_calls, 1)
+
+  // Clearing "a" clears stale diagnostic.
+  let _ = inp.set("a", 5)
+  assert_eq(report_a.get(()), [])
+}
+
+///|
+test "tracked EntityTable keeps stable IDs, early-cutoffs unchanged entities, and tombstones removed ones" {
+  let rt = @cambium.Runtime::new()
+  let src : @cambium.Input[String, (Int32, Int32)] = rt.new_input(name="src")
+  let entities : @cambium.EntityTable[String, Int32] = rt.new_entity_table(
+    name="fn_body",
+  )
+  let mut a_reads = 0
+  let mut b_reads = 0
+
+  let extract = rt.new_memo(
+    name="extract",
+    _ => {
+      let (a, b) = src.get_or("mod", (0, 0))
+      let id_a = entities.create("a", a)
+      if b >= 0 {
+        let id_b = entities.create("b", b)
+        (id_a, Some(id_b))
+      } else {
+        (id_a, None)
+      }
+    },
+  )
+  let use_a = rt.new_memo(
+    name="use_a",
+    _ => {
+      a_reads += 1
+      let (id_a, _) = extract.get(())
+      entities.get(id_a).unwrap_or(-1) * 10
+    },
+  )
+  let use_b = rt.new_memo(
+    name="use_b",
+    _ => {
+      b_reads += 1
+      let (_, id_b_opt) = extract.get(())
+      match id_b_opt {
+        Some(id_b) => entities.get(id_b).unwrap_or(-1) * 100
+        None => -1
+      }
+    },
+  )
+
+  let _ = src.set("mod", (2, 3))
+  assert_eq(use_a.get(()), 20)
+  assert_eq(use_b.get(()), 300)
+  assert_eq(a_reads, 1)
+  assert_eq(b_reads, 1)
+
+  // Change only `b`: `id_a` value unchanged -> `use_a` must NOT recompute.
+  let _ = src.set("mod", (2, 7))
+  assert_eq(use_a.get(()), 20)
+  assert_eq(use_b.get(()), 700)
+  assert_eq(a_reads, 1)
+  assert_eq(b_reads, 2)
+
+  // Remove `b` by setting it negative -> entity `b` tombstoned.
+  let _ = src.set("mod", (2, -1))
+  let (_, id_b_opt) = extract.get(())
+  assert_true(id_b_opt is None)
+  assert_eq(use_b.get(()), -1)
+}
+
+///|
+test "batch coalesces revisions, sweep reclaims cold slots, observer & explain work" {
+  let rt = @cambium.Runtime::new()
+  let events : Array[@cambium.Event] = []
+  rt.set_observer(ev => events.push(ev))
+  let inp : @cambium.Input[String, Int32] = rt.new_input(name="inp")
+  let q = rt.new_memo(name="q", lru_capacity=2, k => inp.get_or(k, 0) + 1)
+
+  // Empty batch does not bump revision.
+  let r0 = rt.revision()
+  assert_false(rt.batch(() => ()))
+  assert_eq(rt.revision(), r0)
+
+  // Multi-write batch bumps revision exactly once.
+  assert_true(
+    rt.batch(
+      () => {
+        let _ = inp.set("a", 1)
+        let _ = inp.set("b", 2)
+        let _ = inp.set("c", 3)
+      },
+    ),
+  )
+  assert_eq(rt.revision().as_int64(), r0.as_int64() + 1L)
+
+  assert_eq(q.get("a"), 2)
+  assert_eq(q.explain("a").reason, "verified at current revision")
+  assert_eq(q.get("b"), 3)
+  assert_eq(q.get("c"), 4)
+  // LRU capacity of 2 kept only the 2 most recently accessed keys.
+  assert_eq(q.length(), 2)
+
+  // Remove "a" and sweep cold slots in a later revision.
+  let _ = inp.remove("a")
+  let _ = inp.set("b", 20)
+  let _ = q.get("b")
+  let sw = rt.sweep()
+  assert_true(sw.evicted_memos >= 1)
+  assert_eq(rt.stats().sweeps, 1)
+  assert_true(events.length() > 0)
+  assert_eq(q.get("b"), 21)
+  assert_eq(q.get("c"), 4)
+  assert_eq(q.get("a"), 1)
+}
+
+///|
+test "regression: LRU eviction of entity/accumulator creator invalidates high-durability readers" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let high_in : @cambium.Input[String, Int32] = rt.new_input(
+    name="high_in",
+    durability=dur_high(),
+  )
+  let low_in : @cambium.Input[String, Int32] = rt.new_input(
+    name="low_in",
+    durability=dur_low(),
+  )
+  let entities : @cambium.EntityTable[String, Int32] = rt.new_entity_table(
+    name="high_ent",
+    durability=dur_high(),
+  )
+  let _ = high_in.set("k1", 100)
+  let _ = high_in.set("k2", 200)
+  let _ = low_in.set("tick", 1)
+
+  // Creator B has lru_capacity=1 and High durability.
+  let creator = rt.new_memo(
+    name="creator_b",
+    lru_capacity=1,
+    k => {
+      let v = high_in.get_or(k, 0)
+      entities.create(k, v)
+    },
+  )
+  // Holder H caches the EntityId returned by B (High durability).
+  let holder = rt.new_memo(name="holder_h", k => creator.get(k))
+  // High-durability reader A reads the entity via holder H.
+  let reader_a = rt.new_memo(
+    name="reader_a",
+    k => {
+      let eid = holder.get(k)
+      entities.get(eid)
+    },
+  )
+  let reader_fresh = rt.new_memo(
+    name="reader_fresh",
+    k => {
+      let eid = holder.get(k)
+      entities.get(eid)
+    },
+  )
+  let direct_reader = rt.new_memo(
+    name="direct_reader",
+    (eid : @cambium.EntityId) => entities.get(eid),
+  )
+
+  let e1 = holder.get("k1")
+  assert_eq(reader_a.get("k1"), Some(100))
+  assert_eq(direct_reader.get(e1), Some(100))
+
+  // Evict creator("k1") via LRU by querying creator("k2"), then bump only Low input.
+  let _ = creator.get("k2")
+  assert_eq(creator.length(), 1)
+  let _ = low_in.set("tick", 2)
+
+  assert_eq(direct_reader.get(e1), None)
+  assert_eq(reader_fresh.get("k1"), Some(100))
+  let _ = creator.get("k2")
+  assert_eq(reader_a.get("k1"), Some(100))
+  assert_rt_clean()
+
+  // Entity created by a Low-durability creator in a High-durability EntityTable
+  // must inherit Low durability so direct readers never miss Low-revision updates.
+  let low_creator = rt.new_memo(
+    name="low_creator",
+    _ => {
+      let v = low_in.get_or("tick", 0)
+      entities.create("low_key", v * 10)
+    },
+  )
+  let low_eid = low_creator.get(())
+  assert_eq(direct_reader.get(low_eid), Some(20))
+  let _ = low_in.set("tick", 5)
+  let _ = low_creator.get(())
+  assert_eq(direct_reader.get(low_eid), Some(50))
+  assert_rt_clean()
+
+  // Accumulator soundness when producer or intermediate memo is LRU-evicted.
+  let acc : @cambium.Accumulator[String] = rt.new_accumulator(name="evict_acc")
+  let prod = rt.new_memo(
+    name="prod",
+    lru_capacity=1,
+    k => {
+      let v = high_in.get_or(k, 0)
+      acc.push("d:\{k}=\{v}")
+      v
+    },
+  )
+  let mid = rt.new_memo(name="mid", lru_capacity=1, k => prod.get(k))
+  let top = rt.new_memo(name="top", k => mid.get(k))
+  let cons = rt.new_memo(name="cons", k => acc.accumulated(top, k))
+  assert_eq(cons.get("k1"), ["d:k1=100"])
+  let _ = mid.get("k2")
+  let _ = low_in.set("tick", 6)
+  assert_eq(cons.get("k1"), ["d:k1=100"])
+  assert_rt_clean()
+}
+
+///|
+test "regression: cycle_tainted slot short-circuits redundant deep verification" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let cycle_on : @cambium.Input[Unit, Bool] = rt.new_input(name="cycle_on")
+  let unrelated : @cambium.Input[Unit, Int32] = rt.new_input(name="unrelated")
+  let dep_in : @cambium.Input[Unit, Int32] = rt.new_input(
+    name="dep_in",
+    durability=dur_high(),
+  )
+  let _ = cycle_on.set((), true)
+  let _ = unrelated.set((), 1)
+  let _ = dep_in.set((), 10)
+
+  let dep_q = rt.new_memo(name="dep_q", _ => dep_in.get_or((), 0) + 1)
+  let a_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let b = rt.new_memo(
+    name="b",
+    _ => {
+      if cycle_on.get_or((), false) {
+        a_ref.val.unwrap().get(())
+      } else {
+        5
+      }
+    },
+  )
+  let a = rt.new_memo_with_recovery(
+    name="a",
+    recover=(_k, _c) => 100,
+    _ => {
+      let base = dep_q.get(())
+      base + b.get(())
+    },
+  )
+  a_ref.val = Some(a)
+
+  assert_eq(a.get(()), 111)
+  assert_eq(a.explain(()).reason, "participated in a cycle")
+
+  rt.reset_stats()
+  let _ = unrelated.set((), 2)
+  assert_eq(a.get(()), 111)
+  assert_eq(rt.stats().deep_verifications, 0)
+  assert_rt_clean()
+
+  let _ = cycle_on.set((), false)
+  assert_eq(a.get(()), 16)
+  rt.reset_stats()
+  let _ = unrelated.set((), 3)
+  assert_eq(a.get(()), 16)
+  assert_eq(rt.stats().recomputations, 0)
+  assert_rt_clean()
+}
+
+///|
+test "CancelToken interrupts execution/verification/fixpoint and sweep reclaims dead slots" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let tok = @cambium.CancelToken::new()
+  rt.set_cancel_token(tok)
+  let inp : @cambium.Input[String, Int32] = rt.new_input(name="inp")
+  let entities : @cambium.EntityTable[String, Int32] = rt.new_entity_table(
+    name="ent",
+  )
+  let _ = inp.set("a", 1)
+  let _ = inp.set("b", 2)
+
+  let q = rt.new_memo(
+    name="q",
+    k => {
+      let v = inp.get_or(k, 0)
+      let _ = entities.create(k, v * 10)
+      if v == 99 {
+        tok.cancel()
+        rt.check_cancelled()
+      }
+      v + 1
+    },
+  )
+
+  tok.cancel()
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = q.get("never_cached")
+      },
+    ) is Some(@cambium.Cancelled),
+  )
+  assert_eq(q.length(), 0)
+  assert_false(rt.is_in_query())
+  assert_rt_clean()
+  tok.reset()
+
+  assert_eq(q.get("a"), 2)
+  assert_eq(q.get("b"), 3)
+  let _ = inp.set("c", 99)
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = q.get("c")
+      },
+    ) is Some(@cambium.Cancelled),
+  )
+  assert_false(rt.is_in_query())
+  assert_false(q.is_cached("c"))
+  assert_rt_clean()
+  tok.reset()
+
+  let fp_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let mut fp_steps = 0
+  let fp = rt.new_memo_fixpoint(
+    name="fp_cancel",
+    initial=_ => 0,
+    _ => {
+      fp_steps += 1
+      let prev = fp_ref.val.unwrap().get(())
+      if fp_steps == 2 {
+        tok.cancel()
+        rt.check_cancelled()
+      }
+      if prev < 3 {
+        prev + 1
+      } else {
+        prev
+      }
+    },
+  )
+  fp_ref.val = Some(fp)
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = fp.get(())
+      },
+    ) is Some(@cambium.Cancelled),
+  )
+  assert_false(rt.is_in_query())
+  assert_rt_clean()
+  tok.reset()
+  assert_eq(fp.get(()), 3)
+  assert_rt_clean()
+
+  let _ = inp.remove("b")
+  let _ = inp.set("a", 10)
+  assert_eq(q.get("a"), 11)
+  let sw1 = rt.sweep()
+  assert_true(sw1.evicted_memos >= 2)
+  assert_true(sw1.evicted_inputs >= 1)
+  assert_false(q.is_cached("b"))
+  assert_false(q.is_cached("c"))
+  assert_true(q.is_cached("a"))
+  assert_rt_clean()
+
+  let _ = inp.set("a", 11)
+  assert_eq(q.get("a"), 12)
+  let sw2 = rt.sweep()
+  assert_true(sw2.evicted_entities >= 1)
+  assert_rt_clean()
+}
+
+///|
+fn make_diamond_fixture() -> #(
+  rt : @cambium.Runtime,
+  cfg : @cambium.Input[String, Int32],
+  src : @cambium.Input[String, String],
+  parsed : @cambium.Memo[String, Int32],
+  root : @cambium.Memo[String, Int32],
+  counts : () -> #(
+    parse : Int32,
+    left : Int32,
+    right : Int32,
+    join : Int32,
+    root : Int32,
+  ),
+) raise @cambium.CambiumError {
+  let rt = @cambium.Runtime::new()
+  let cfg : @cambium.Input[String, Int32] = rt.new_input(
+    name="cfg",
+    durability=dur_high(),
+  )
+  let src : @cambium.Input[String, String] = rt.new_input(
+    name="src",
+    durability=dur_low(),
+  )
+  let _ = cfg.set("scale", 10)
+  let _ = src.set("hot", "5 // comment v1")
+  let _ = src.set("cold", "7 // cold v1")
+  let mut parse_calls = 0
+  let mut left_calls = 0
+  let mut right_calls = 0
+  let mut join_calls = 0
+  let mut root_calls = 0
+  let parsed = rt.new_memo(
+    name="parsed",
+    k => {
+      parse_calls += 1
+      let raw = src.get_or(k, "0")
+      let head = match raw.find("//") {
+        Some(i) => raw.clamped_view(start=0, end=i).to_owned().trim().to_owned()
+        None => raw.trim().to_owned()
+      }
+      head.length()
+    },
+  )
+  let left = rt.new_memo(
+    name="left",
+    k => {
+      left_calls += 1
+      parsed.get(k) * cfg.get_or("scale", 1) + 1
+    },
+  )
+  let right = rt.new_memo(
+    name="right",
+    k => {
+      right_calls += 1
+      parsed.get(k) * 2 + cfg.get_or("scale", 1)
+    },
+  )
+  let joined = rt.new_memo(
+    name="joined",
+    k => {
+      join_calls += 1
+      left.get(k) + right.get(k)
+    },
+  )
+  let root = rt.new_memo(
+    name="root",
+    k => {
+      root_calls += 1
+      joined.get(k) * 3
+    },
+  )
+  let counts = () => #(
+    parse = parse_calls,
+    left = left_calls,
+    right = right_calls,
+    join = join_calls,
+    root = root_calls,
+  )
+  #(rt~, cfg~, src~, parsed~, root~, counts~)
+}
+
+///|
+test "deep diamond DAG early-cutoff, sweep eviction, and re-execution parity" {
+  let #(rt~, cfg~, src~, parsed~, root~, counts~) = make_diamond_fixture()
+  given _rt : @cambium.Runtime = rt
+
+  let oracle = (raw : String, scale : Int32) => {
+    let head = match raw.find("//") {
+      Some(i) => raw.clamped_view(start=0, end=i).to_owned().trim().to_owned()
+      None => raw.trim().to_owned()
+    }
+    let p = head.length()
+    (p * scale + 1 + (p * 2 + scale)) * 3
+  }
+
+  assert_eq(root.get("hot"), oracle("5 // comment v1", 10))
+  assert_eq(root.get("cold"), oracle("7 // cold v1", 10))
+  let c1 = counts()
+  assert_eq(c1.parse, 2)
+  assert_eq(c1.left, 2)
+  assert_eq(c1.right, 2)
+  assert_eq(c1.join, 2)
+  assert_eq(c1.root, 2)
+
+  // Trivia-only edit on "hot": ONLY `parsed("hot")` recomputes.
+  let _ = src.set("hot", "5 // comment v2 changed")
+  assert_eq(root.get("hot"), oracle("5 // comment v2 changed", 10))
+  let c2 = counts()
+  assert_eq(c2.parse, 3)
+  assert_eq(c2.left, 2)
+  assert_eq(c2.right, 2)
+  assert_eq(c2.join, 2)
+  assert_eq(c2.root, 2)
+  assert_true(rt.stats().early_cutoffs >= 1)
+
+  let sw = rt.sweep()
+  assert_eq(sw.evicted_memos, 5)
+  assert_true(root.is_cached("hot"))
+  assert_false(root.is_cached("cold"))
+  assert_false(parsed.is_cached("cold"))
+  assert_rt_clean()
+
+  let _ = cfg.set("scale", 20)
+  let _ = src.set("cold", "123 // cold v2")
+  assert_eq(root.get("hot"), oracle("5 // comment v2 changed", 20))
+  assert_eq(root.get("cold"), oracle("123 // cold v2", 20))
+  assert_rt_clean()
+}
+
+///|
+test "regression: Verifying-phase fixpoint cycle cancelled mid-walk leaves zero dangling fixpoint state" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let tok = @cambium.CancelToken::new()
+  rt.set_cancel_token(tok)
+  let cyclic : @cambium.Input[Unit, Bool] = rt.new_input(name="cyclic")
+  let fail_now : @cambium.Input[Unit, Bool] = rt.new_input(name="fail_now")
+  let _ = cyclic.set((), false)
+  let _ = fail_now.set((), false)
+
+  let a_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let b = rt.new_memo(
+    name="B",
+    _ => {
+      if cyclic.get_or((), false) {
+        let cur = a_ref.val.unwrap().get(())
+        if fail_now.get_or((), false) {
+          tok.cancel()
+          rt.check_cancelled()
+        }
+        if cur < 3 {
+          cur + 1
+        } else {
+          cur
+        }
+      } else {
+        5
+      }
+    },
+  )
+  let a = rt.new_memo_fixpoint(
+    name="A",
+    initial=_ => 0,
+    max_iterations=16,
+    _ => b.get(()),
+  )
+  a_ref.val = Some(a)
+
+  assert_eq(a.get(()), 5)
+  assert_rt_clean()
+
+  let _ = cyclic.set((), true)
+  let _ = fail_now.set((), true)
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = a.get(())
+      },
+    ) is Some(@cambium.Cancelled),
+  )
+  assert_false(rt.is_in_query())
+  assert_rt_clean()
+
+  tok.reset()
+  let _ = fail_now.set((), false)
+  assert_eq(a.get(()), 3)
+  assert_rt_clean()
+}
+
+///|
+test "regression: EntityTable rolls back durability alongside value and changed_at on cancellation" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let tok = @cambium.CancelToken::new()
+  rt.set_cancel_token(tok)
+  let high_in : @cambium.Input[Unit, Int32] = rt.new_input(
+    name="high_in",
+    durability=dur_high(),
+  )
+  let low_in : @cambium.Input[Unit, Int32] = rt.new_input(
+    name="low_in",
+    durability=dur_low(),
+  )
+  let entities : @cambium.EntityTable[String, Int32] = rt.new_entity_table(
+    name="ent",
+    durability=dur_high(),
+  )
+  let _ = high_in.set((), 1)
+  let _ = low_in.set((), 0)
+  let saved_id : Ref[@cambium.EntityId?] = { val: None, }
+
+  let creator = rt.new_memo(
+    name="creator",
+    _ => {
+      let h = high_in.get_or((), 0)
+      if h == 1 {
+        let id = entities.create("k", 10)
+        saved_id.val = Some(id)
+        id
+      } else {
+        let _ = low_in.get_or((), 0)
+        let id = entities.create("k", 99)
+        tok.cancel()
+        rt.check_cancelled()
+        id
+      }
+    },
+  )
+
+  let eid = creator.get(())
+  let reader = rt.new_memo(name="reader", _ => entities.get(eid).unwrap_or(-1))
+  assert_eq(reader.get(()), 10)
+
+  let _ = high_in.set((), 2)
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = creator.get(())
+      },
+    ) is Some(@cambium.Cancelled),
+  )
+  assert_rt_clean()
+  tok.reset()
+
+  let _ = high_in.set((), 1)
+  assert_eq(reader.get(()), 10)
+  rt.reset_stats()
+  let _ = low_in.set((), 42)
+  assert_eq(reader.get(()), 10)
+  assert_true(rt.stats().durability_skips >= 1)
+  assert_rt_clean()
+}
+
+///|
+test "EntityTable rollback does not leave committed child memos with phantom values" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let tok = @cambium.CancelToken::new()
+  rt.set_cancel_token(tok)
+  let inp : @cambium.Input[Unit, Int32] = rt.new_input(name="inp")
+  let entities : @cambium.EntityTable[String, Int32] = rt.new_entity_table(
+    name="ent",
+  )
+  let _ = inp.set((), 1)
+  let eid_ref : Ref[@cambium.EntityId?] = { val: None, }
+  let child = rt.new_memo(
+    name="child",
+    (id : @cambium.EntityId) => { entities.get(id).unwrap_or(-1) * 2 },
+  )
+  let creator = rt.new_memo(
+    name="creator",
+    _ => {
+      let v = inp.get_or((), 0)
+      let id = entities.create("k", v * 10)
+      eid_ref.val = Some(id)
+      if v == 2 {
+        let _ = child.get(id)
+        tok.cancel()
+        rt.check_cancelled()
+      }
+      id
+    },
+  )
+  let eid = creator.get(())
+  assert_eq(child.get(eid), 20)
+  let _ = inp.set((), 2)
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = creator.get(())
+      },
+    ) is Some(@cambium.Cancelled),
+  )
+  tok.reset()
+  assert_eq(child.get(eid), 20)
+  assert_rt_clean()
+}
+
+///|
+test "Accumulator detects dynamic DAG switch under early cutoff and avoids false invalidation on value change" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let flag : @cambium.Input[Unit, Bool] = rt.new_input(name="flag")
+  let src : @cambium.Input[Unit, Int32] = rt.new_input(name="src")
+  let diags : @cambium.Accumulator[String] = rt.new_accumulator(name="diags")
+  let _ = flag.set((), false)
+  let _ = src.set((), 1)
+
+  let branch_b = rt.new_memo(
+    name="B",
+    _ => {
+      diags.push("diag_B")
+      0
+    },
+  )
+  let branch_a = rt.new_memo(
+    name="A",
+    _ => {
+      diags.push("diag_A")
+      0
+    },
+  )
+  assert_eq(branch_b.get(()), 0)
+  let _ = flag.set((), true)
+  let switcher = rt.new_memo(
+    name="M",
+    _ => {
+      if flag.get_or((), false) {
+        branch_a.get(())
+      } else {
+        branch_b.get(())
+      }
+    },
+  )
+  let q = rt.new_memo(name="Q", _ => diags.accumulated(switcher, ()))
+  assert_eq(q.get(()), ["diag_A"])
+
+  let _ = flag.set((), false)
+  assert_eq(q.get(()), ["diag_B"])
+
+  let mut diag_memo_runs = 0
+  let ast_memo = rt.new_memo(name="ast", _ => src.get_or((), 0) * 100)
+  let diag_memo = rt.new_memo(
+    name="diag_memo",
+    _ => {
+      diag_memo_runs += 1
+      diags.accumulated(ast_memo, ())
+    },
+  )
+  assert_eq(diag_memo.get(()), [])
+  assert_eq(diag_memo_runs, 1)
+  let _ = src.set((), 2)
+  assert_eq(diag_memo.get(()), [])
+  assert_eq(diag_memo_runs, 1)
+  assert_rt_clean()
+}
+
+///|
+test "nested Fixpoint does not duplicate diagnostics or tombstone entities" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let diags : @cambium.Accumulator[String] = rt.new_accumulator(name="diags")
+  let entities : @cambium.EntityTable[String, Int32] = rt.new_entity_table(
+    name="ent",
+  )
+  let helper = rt.new_memo(
+    name="helper",
+    _ => {
+      diags.push("from_helper")
+      entities.create("h", 42)
+    },
+  )
+  let inner_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let inner = rt.new_memo_fixpoint(
+    name="inner",
+    initial=_ => 0,
+    max_iterations=8,
+    _ => {
+      let cur = inner_ref.val.unwrap().get(())
+      let _ = helper.get(())
+      if cur < 2 {
+        cur + 1
+      } else {
+        cur
+      }
+    },
+  )
+  inner_ref.val = Some(inner)
+  let outer_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let outer = rt.new_memo_fixpoint(
+    name="outer",
+    initial=_ => 0,
+    max_iterations=8,
+    _ => {
+      let eid = helper.get(())
+      let iv = inner.get(())
+      let ov = outer_ref.val.unwrap().get(())
+      let ev = entities.get(eid).unwrap_or(-1)
+      let target = iv + ev
+      if ov < target {
+        ov + 22
+      } else {
+        target
+      }
+    },
+  )
+  outer_ref.val = Some(outer)
+  assert_eq(outer.get(()), 44)
+  assert_eq(diags.accumulated(outer, ()), ["from_helper"])
+  let eid = helper.get(())
+  assert_eq(entities.get(eid), Some(42))
+  assert_rt_clean()
+}
+
+///|
+test "querying inside Runtime::batch does not poison subsequent mutations" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let inp : @cambium.Input[String, Int32] = rt.new_input(name="inp")
+  let q = rt.new_memo(name="q", k => inp.get_or(k, 0) * 3)
+  let in_batch_val : Ref[Int32] = { val: 0, }
+  let changed = rt.batch(
+    () => {
+      let _ = inp.set("a", 1)
+      in_batch_val.val = q.get("a")
+      let _ = inp.set("a", 2)
+    },
+  )
+  assert_true(changed)
+  assert_eq(in_batch_val.val, 3)
+  assert_eq(q.get("a"), 6)
+  let mut inner_changed = true
+  let outer_changed = rt.batch(
+    () => {
+      let _ = inp.set("a", 5)
+      inner_changed = rt.batch(() => ())
+    },
+  )
+  assert_true(outer_changed)
+  assert_false(inner_changed)
+  assert_eq(q.get("a"), 15)
+  assert_rt_clean()
+}
+
+///|
+test "Accumulator recovers when intermediate memo 2+ hops down is LRU-evicted" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let high_in : @cambium.Input[String, Int32] = rt.new_input(
+    name="high_in",
+    durability=dur_high(),
+  )
+  let acc : @cambium.Accumulator[String] = rt.new_accumulator(name="acc")
+  let _ = high_in.set("k1", 10)
+  let _ = high_in.set("k2", 20)
+  let prod = rt.new_memo(
+    name="prod",
+    k => {
+      let v = high_in.get_or(k, 0)
+      acc.push("d:\{k}=\{v}")
+      v
+    },
+  )
+  let mid = rt.new_memo(name="mid", lru_capacity=1, k => prod.get(k))
+  let outer = rt.new_memo(name="outer", k => mid.get(k))
+  let top = rt.new_memo(name="top", k => outer.get(k))
+  assert_eq(acc.accumulated(top, "k1"), ["d:k1=10"])
+  let _ = mid.get("k2")
+  assert_false(mid.is_cached("k1"))
+  assert_eq(acc.accumulated(top, "k1"), ["d:k1=10"])
+  assert_rt_clean()
+}
+
+///|
+test "Fixpoint durability, entity self-read durability, and cancel slot cleanup" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let high_in : @cambium.Input[Unit, Int32] = rt.new_input(
+    name="high",
+    durability=dur_high(),
+  )
+  let low_in : @cambium.Input[Unit, Int32] = rt.new_input(
+    name="low",
+    durability=dur_low(),
+  )
+  let _ = high_in.set((), 5)
+  let _ = low_in.set((), 1)
+
+  let fp = rt.new_memo_fixpoint(
+    name="fp",
+    initial=_ => 0,
+    _ => { high_in.get_or((), 0) + 1 },
+  )
+  assert_eq(fp.get(()), 6)
+  assert_eq(fp.durability_of(()), Some(dur_high()))
+  rt.reset_stats()
+  let _ = low_in.set((), 2)
+  assert_eq(fp.get(()), 6)
+  assert_true(rt.stats().durability_skips >= 1)
+
+  let entities : @cambium.EntityTable[String, Int32] = rt.new_entity_table(
+    name="self_ent",
+    durability=dur_high(),
+  )
+  let self_creator = rt.new_memo(
+    name="self_creator",
+    _ => {
+      let v = high_in.get_or((), 0)
+      let id = entities.create("x", v * 2)
+      entities.get(id).unwrap_or(0)
+    },
+  )
+  assert_eq(self_creator.get(()), 10)
+  assert_eq(self_creator.durability_of(()), Some(dur_high()))
+
+  let tok = @cambium.CancelToken::new()
+  let cancel_q = rt.new_memo(
+    name="cancel_q",
+    lru_capacity=2,
+    (k : Int32) => {
+      rt.check_cancelled()
+      k + 1
+    },
+  )
+  tok.cancel()
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = rt.with_cancel_token(tok, () => cancel_q.get(99))
+      },
+    ) is Some(@cambium.Cancelled),
+  )
+  assert_eq(cancel_q.length(), 0)
+  assert_rt_clean()
+}
+
+///|
+test "Input::keys/clear/set_durability, Memo::evict/peek, EntityTable::key_of/remove, Interner::get" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let files : @cambium.Input[String, String] = rt.new_input(name="files")
+  let _ = files.set("a.gmbt", "v1")
+  let _ = files.set("b.gmbt", "v1")
+  let mut list_runs = 0
+  let file_list = rt.new_memo(
+    name="file_list",
+    _ => {
+      list_runs += 1
+      let ks = files.keys()
+      ks.sort()
+      ks
+    },
+  )
+  assert_eq(file_list.get(()), ["a.gmbt", "b.gmbt"])
+  assert_eq(list_runs, 1)
+  let _ = files.set("a.gmbt", "v2")
+  assert_eq(file_list.get(()), ["a.gmbt", "b.gmbt"])
+  assert_eq(list_runs, 1)
+  let _ = files.set("c.gmbt", "v1")
+  assert_eq(file_list.get(()), ["a.gmbt", "b.gmbt", "c.gmbt"])
+  assert_eq(list_runs, 2)
+  assert_eq(files.live_length(), 3)
+  assert_true(files.set_durability("a.gmbt", dur_high()))
+  assert_eq(files.durability("a.gmbt"), Some(dur_high()))
+  assert_eq(file_list.peek(()), Some(["a.gmbt", "b.gmbt", "c.gmbt"]))
+  assert_true(file_list.changed_at(()) is Some(_))
+  assert_true(file_list.evict(()))
+  assert_eq(file_list.peek(()), None)
+  files.clear()
+  assert_eq(files.live_length(), 0)
+
+  let interner : @cambium.Interner[String] = rt.new_interner()
+  assert_false(interner.contains("foo"))
+  assert_eq(interner.get("foo"), None)
+  let id = interner.intern("foo")
+  assert_true(interner.contains("foo"))
+  assert_eq(interner.get("foo"), Some(id))
+
+  let ents : @cambium.EntityTable[String, Int32] = rt.new_entity_table(
+    name="root_ents",
+  )
+  let eid = ents.create("root_k", 7)
+  assert_eq(ents.key_of(eid), Some("root_k"))
+  assert_true(ents.is_live(eid))
+  assert_eq(ents.live_length(), 1)
+  assert_true(ents.remove("root_k"))
+  assert_false(ents.is_live(eid))
+  assert_eq(ents.live_length(), 0)
+
+  let rev = rt.revision()
+  assert_eq(rev.saturating_sub(1000L).as_int64(), 1L)
+  let _ = rt.last_changed_at(dur_low())
+  let _ = rt.sweep_older_than(2L)
+  assert_rt_clean()
+}
+
+///|
+test "Fixpoint preserves caching, durability, and accumulator isolation of independent acyclic helpers" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let high_in : @cambium.Input[Unit, Int32] = rt.new_input(
+    name="high_in",
+    durability=dur_high(),
+  )
+  let low_in : @cambium.Input[Unit, Int32] = rt.new_input(
+    name="low_in",
+    durability=dur_low(),
+  )
+  let diags : @cambium.Accumulator[String] = rt.new_accumulator(name="diags")
+  let _ = high_in.set((), 10)
+  let _ = low_in.set((), 1)
+
+  let mut parse_runs = 0
+  let parse = rt.new_memo(
+    name="parse",
+    _ => {
+      parse_runs += 1
+      diags.push("parse_diag")
+      high_in.get_or((), 0) * 2
+    },
+  )
+  let type_of = rt.new_memo_fixpoint(
+    name="type_of",
+    initial=_ => 0,
+    (k : Int32) => { parse.get(()) + k },
+  )
+  assert_eq(type_of.get(1), 21)
+  assert_eq(type_of.get(2), 22)
+  assert_eq(type_of.get(3), 23)
+  assert_eq(parse_runs, 1)
+
+  let mut h_runs = 0
+  let helper = rt.new_memo(
+    name="H",
+    _ => {
+      h_runs += 1
+      diags.push("h_diag")
+      high_in.get_or((), 0) + 5
+    },
+  )
+  let a_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let cyclic_a = rt.new_memo_fixpoint(
+    name="A",
+    initial=_ => 0,
+    max_iterations=8,
+    _ => {
+      diags.push("a_diag")
+      let hv = helper.get(())
+      let lv = low_in.get_or((), 0)
+      let cur = a_ref.val.unwrap().get(())
+      let target = hv + lv
+      if cur < target {
+        cur + 8
+      } else {
+        target
+      }
+    },
+  )
+  a_ref.val = Some(cyclic_a)
+  assert_eq(cyclic_a.get(()), 16)
+  assert_eq(h_runs, 1)
+  assert_eq(helper.durability_of(()), Some(dur_high()))
+  assert_eq(diags.accumulated(helper, ()), ["h_diag"])
+  let a_diags = diags.accumulated(cyclic_a, ())
+  assert_true(a_diags.contains("a_diag"))
+  assert_true(a_diags.contains("h_diag"))
+  let _ = low_in.set((), 2)
+  assert_eq(cyclic_a.get(()), 17)
+  assert_eq(h_runs, 1)
+  assert_rt_clean()
+}
+
+///|
+test "cancelled fresh query cleans reset hooks and mid-query entity rollback keeps commit rev fresh" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let tok = @cambium.CancelToken::new()
+  let acc : @cambium.Accumulator[String] = rt.new_accumulator(name="acc")
+  let ents : @cambium.EntityTable[String, Int32] = rt.new_entity_table(
+    name="ents",
+  )
+
+  let doomed = rt.new_memo(
+    name="doomed",
+    (k : Int32) => {
+      acc.push("d:\{k}")
+      let _ = ents.create("e:\{k}", k)
+      tok.cancel()
+      rt.check_cancelled()
+      k
+    },
+  )
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = rt.with_cancel_token(tok, () => doomed.get(1))
+      },
+    ) is Some(@cambium.Cancelled),
+  )
+  assert_eq(doomed.length(), 0)
+  assert_rt_clean()
+
+  tok.reset()
+  let outer = rt.new_memo(
+    name="outer_catch",
+    _ => {
+      let sub_val = rt.with_cancel_token(tok, () => doomed.get(2)) catch {
+        _ => -1
+      }
+      sub_val + 10
+    },
+  )
+  assert_eq(outer.get(()), 9)
+  assert_eq(outer.explain(()).reason, "verified at current revision")
+  assert_rt_clean()
+}
+
+///|
+test "child Memo reading uncommitted EntityTable write inside Fixpoint stages provisionally and converges/rolls back" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let ents : @cambium.EntityTable[String, Int32] = rt.new_entity_table(
+    name="fp_ents",
+  )
+  let child = rt.new_memo(
+    name="ent_child",
+    (eid : @cambium.EntityId) => { ents.get(eid).unwrap_or(-1) * 2 },
+  )
+  let fp2_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let fp2 = rt.new_memo_fixpoint(
+    name="fp2",
+    initial=_ => 0,
+    max_iterations=8,
+    _ => {
+      let cur = fp2_ref.val.unwrap().get(())
+      let eid = ents.create("k2", cur)
+      let doubled = child.get(eid)
+      if doubled < 6 {
+        cur + 1
+      } else {
+        cur
+      }
+    },
+  )
+  fp2_ref.val = Some(fp2)
+  assert_eq(fp2.get(()), 3)
+  assert_rt_clean()
+
+  let diverge_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let saved_eid : Ref[@cambium.EntityId?] = { val: None, }
+  let diverge = rt.new_memo_fixpoint(
+    name="diverge",
+    initial=_ => 0,
+    max_iterations=2,
+    _ => {
+      let cur = diverge_ref.val.unwrap().get(())
+      let eid = ents.create("d", cur + 10)
+      saved_eid.val = Some(eid)
+      let _ = child.get(eid)
+      cur + 1
+    },
+  )
+  diverge_ref.val = Some(diverge)
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = diverge.get(())
+      },
+    ) is Some(@cambium.FixpointLimitExceeded(_, _)),
+  )
+  let eid = saved_eid.val.unwrap()
+  assert_eq(child.get(eid), -2)
+  assert_rt_clean()
+}
+
+///|
+test "Fixpoint rollback and aborted Verifying clean up fresh uninitialized MemoSlots without inflating length or LRU" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let div_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let child = rt.new_memo(
+    name="child_lru",
+    lru_capacity=1,
+    (k : Int32) => {
+      if k == 99 {
+        div_ref.val.unwrap().get(()) + k
+      } else {
+        k * 2
+      }
+    },
+  )
+  assert_eq(child.get(1), 2)
+  assert_eq(child.length(), 1)
+
+  // Diverging fixpoint calls a fresh cycle-dependent key on `child`; rollback
+  // must remove the uninitialized slot so `child.length()` stays 1 and key 1
+  // is never displaced.
+  let diverge = rt.new_memo_fixpoint(
+    name="diverge_clean",
+    initial=_ => 0,
+    max_iterations=2,
+    _ => {
+      let cur = div_ref.val.unwrap().get(())
+      let _ = child.get(99)
+      cur + 1
+    },
+  )
+  div_ref.val = Some(diverge)
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = diverge.get(())
+      },
+    ) is Some(@cambium.FixpointLimitExceeded(_, _)),
+  )
+  assert_eq(diverge.length(), 0)
+  assert_eq(child.length(), 1)
+  assert_true(child.is_cached(1))
+  assert_false(child.is_cached(99))
+  assert_rt_clean()
+
+  // Cancelled fixpoint mid-cycle also cleans up fresh uninitialized child slots.
+  let tok = @cambium.CancelToken::new()
+  let mut steps : Int32 = 0
+  let cfp_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let cancel_child = rt.new_memo(
+    name="cancel_child",
+    lru_capacity=1,
+    (k : Int32) => cfp_ref.val.unwrap().get(()) + k + 10,
+  )
+  let cfp = rt.new_memo_fixpoint(
+    name="cancel_fp",
+    initial=_ => 0,
+    max_iterations=8,
+    _ => {
+      let cur = cfp_ref.val.unwrap().get(())
+      let _ = cancel_child.get(7)
+      steps += 1
+      if steps == 2 {
+        tok.cancel()
+        rt.check_cancelled()
+      }
+      cur + 1
+    },
+  )
+  cfp_ref.val = Some(cfp)
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = rt.with_cancel_token(tok, () => cfp.get(()))
+      },
+    ) is Some(@cambium.Cancelled),
+  )
+  assert_eq(cfp.length(), 0)
+  assert_eq(cancel_child.length(), 0)
+  assert_rt_clean()
+
+  // Aborted Verifying on a fresh uninitialized child cleans up its slot immediately.
+  let gate : @cambium.Input[Unit, Bool] = rt.new_input(name="gate")
+  let _ = gate.set((), false)
+  let head_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let fresh_helper = rt.new_memo(
+    name="fresh_helper",
+    (k : Int32) => head_ref.val.unwrap().get(()) + k,
+  )
+  let bridge = rt.new_memo(
+    name="bridge",
+    _ => {
+      if gate.get_or((), false) {
+        fresh_helper.get(5)
+      } else {
+        1
+      }
+    },
+  )
+  let tok2 = @cambium.CancelToken::new()
+  let mut head_runs : Int32 = 0
+  let head = rt.new_memo_fixpoint(
+    name="verify_head",
+    initial=_ => 0,
+    max_iterations=4,
+    _ => {
+      head_runs += 1
+      if head_runs == 2 {
+        tok2.cancel()
+        rt.check_cancelled()
+      }
+      let b = bridge.get(())
+      if b < 2 { b + 1 } else { b }
+    },
+  )
+  head_ref.val = Some(head)
+  assert_eq(head.get(()), 2)
+  let _ = gate.set((), true)
+  // Deep verification of `head` verifies `bridge`, which evaluates fresh
+  // `fresh_helper(5)` hitting `head` (`Verifying`). `fresh_helper(5)` aborts
+  // and cleans up its uninitialized slot; then `head` cancels before commit.
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = rt.with_cancel_token(tok2, () => head.get(()))
+      },
+    ) is Some(@cambium.Cancelled),
+  )
+  assert_eq(fresh_helper.length(), 0)
+  assert_rt_clean()
+}
+
+///|
+test "Accumulator inside fixpoint cycle propagates fallback taint/durability and preserves child diagnostics at lru_capacity=1" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let diags : @cambium.Accumulator[String] = rt.new_accumulator(name="diags")
+
+  // 1. Top-level acc.accumulated with lru_capacity=1 calling parent -> child
+  //    must not evict child before collecting its diagnostics.
+  let rec_ref : Ref[@cambium.Memo[String, Int32]?] = { val: None, }
+  let bounded = rt.new_memo(
+    name="bounded",
+    lru_capacity=1,
+    (k : String) => {
+      if k == "parent" {
+        diags.push("diag_parent")
+        rec_ref.val.unwrap().get("child") + 1
+      } else {
+        diags.push("diag_child")
+        10
+      }
+    },
+  )
+  rec_ref.val = Some(bounded)
+  let collected = diags.accumulated(bounded, "parent")
+  assert_true(collected.contains("diag_parent"))
+  assert_true(collected.contains("diag_child"))
+  assert_eq(bounded.length(), 1)
+  // Calling again after deferred LRU eviction still returns both diagnostics.
+  let collected2 = diags.accumulated(bounded, "parent")
+  assert_true(collected2.contains("diag_parent"))
+  assert_true(collected2.contains("diag_child"))
+  assert_eq(bounded.length(), 1)
+  assert_rt_clean()
+
+  // 2. acc.accumulated / accumulated_direct inside a fixpoint cycle taints the
+  //    caller (preventing premature commit on rollback) and downgrades durability.
+  let limit : @cambium.Input[Unit, Int32] = rt.new_input(
+    name="fp_limit",
+    durability=dur_low(),
+  )
+  let _ = limit.set((), 2)
+  let fp_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let stage_worker = rt.new_memo(
+    name="stage_worker",
+    _ => {
+      let cur = fp_ref.val.unwrap().get(())
+      diags.push("iter:\{cur}")
+      cur
+    },
+  )
+  let diag_observer = rt.new_memo(
+    name="diag_observer",
+    _ => { diags.accumulated_direct(stage_worker, ()).length() },
+  )
+  let fp = rt.new_memo_fixpoint(
+    name="fp_acc",
+    initial=_ => 0,
+    max_iterations=8,
+    _ => {
+      let cur = stage_worker.get(())
+      let obs = diag_observer.get(())
+      let bound = limit.get_or((), 0)
+      if cur < bound {
+        cur + 1
+      } else {
+        cur + obs - obs
+      }
+    },
+  )
+  fp_ref.val = Some(fp)
+  assert_eq(fp.get(()), 2)
+  assert_eq(diag_observer.get(()), 1)
+  assert_eq(diags.accumulated_direct(stage_worker, ()), ["iter:2"])
+  assert_eq(diag_observer.durability_of(()), Some(dur_low()))
+  assert_rt_clean()
+
+  // Diverging fixpoint calling `acc.accumulated` on a provisionally staged worker
+  // must taint the observer so it rolls back instead of committing early.
+  let div_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let div_worker = rt.new_memo(
+    name="div_worker",
+    _ => {
+      let cur = div_ref.val.unwrap().get(())
+      diags.push("div:\{cur}")
+      cur
+    },
+  )
+  let div_obs = rt.new_memo(
+    name="div_obs",
+    _ => { diags.accumulated(div_worker, ()).length() },
+  )
+  let div_fp = rt.new_memo_fixpoint(
+    name="div_fp_acc",
+    initial=_ => 0,
+    max_iterations=2,
+    _ => {
+      let cur = div_worker.get(())
+      let _ = div_obs.get(())
+      cur + 1
+    },
+  )
+  div_ref.val = Some(div_fp)
+  assert_true(
+    catch_cambium_err(
+      () => {
+        let _ = div_fp.get(())
+      },
+    ) is Some(@cambium.FixpointLimitExceeded(_, _)),
+  )
+  assert_eq(div_obs.length(), 0)
+  assert_eq(div_worker.length(), 0)
+  assert_rt_clean()
+}
+
+///|
+test "Runtime::export_snapshot, seed_revision, and Input export/restore roundtrip" {
+  let rt = @cambium.Runtime::new()
+  let files : @cambium.Input[String, String] = rt.new_input(
+    name="files",
+    durability=Low,
+  )
+  let cfg : @cambium.Input[String, String] = rt.new_input(
+    name="cfg",
+    durability=High,
+  )
+  let len_memo = rt.new_memo(
+    name="file_len",
+    k => files.get_or(k, "").length() + cfg.get_or("prefix", "").length(),
+  )
+  let _ = cfg.set("prefix", ">>")
+  let _ = files.set("a.txt", "hello")
+  assert_eq(len_memo.get("a.txt"), 7)
+
+  let snap = rt.export_snapshot()
+  assert_eq(snap.revision, rt.revision())
+  assert_true(snap.nodes.iter().any(n => n.kind is Input && n.table == "files"))
+  assert_true(
+    snap.nodes.iter().any(
+      n => n.kind is Memo && n.table == "file_len" && n.deps.length() == 2,
+    ),
+  )
+
+  let exported_files = files.export_entries()
+  let exported_cfg = cfg.export_entries()
+
+  // Hydrate a fresh Runtime preserving revision floor and input entries.
+  let rt2 = @cambium.Runtime::new()
+  rt2.seed_revision(snap.revision)
+  assert_eq(rt2.revision(), snap.revision)
+  let files2 : @cambium.Input[String, String] = rt2.new_input(name="files")
+  let cfg2 : @cambium.Input[String, String] = rt2.new_input(name="cfg")
+  assert_eq(files2.restore_entries(exported_files), 1)
+  assert_eq(cfg2.restore_entries(exported_cfg), 1)
+  assert_eq(files2.get("a.txt"), Some("hello"))
+  assert_eq(cfg2.get("prefix"), Some(">>"))
+  assert_eq(rt2.audit_invariants(), [])
+}
+
+///|
+test "Runtime::with_raw_compute and take_raw_compute are one-shot, recursion-safe, and restore on raise" {
+  let rt = @cambium.Runtime::new()
+  assert_false(rt.take_raw_compute("slot_a"))
+  let mut wrong_slot = true
+  let mut first_take = false
+  let mut second_take = true
+  let mut inner_take = false
+  let mut after_inner = true
+  let v = rt.with_raw_compute(
+    "slot_a",
+    () => {
+      wrong_slot = rt.take_raw_compute("slot_b")
+      first_take = rt.take_raw_compute("slot_a")
+      second_take = rt.take_raw_compute("slot_a")
+      let inner = rt.with_raw_compute(
+        "slot_a",
+        () => {
+          inner_take = rt.take_raw_compute("slot_a")
+          42
+        },
+      )
+      after_inner = rt.take_raw_compute("slot_a")
+      inner
+    },
+  )
+  assert_eq(v, 42)
+  assert_false(wrong_slot)
+  assert_true(first_take)
+  assert_false(second_take)
+  assert_true(inner_take)
+  assert_false(after_inner)
+  assert_false(rt.take_raw_compute("slot_a"))
+
+  let tok = @cambium.CancelToken::new()
+  tok.cancel()
+  let raised = try {
+    let _ : Int32 = rt.with_cancel_token(
+      tok,
+      () => {
+        rt.with_raw_compute(
+          "slot_err",
+          () => {
+            rt.check_cancelled()
+            0
+          },
+        )
+      },
+    )
+    false
+  } catch {
+    @cambium.Cancelled => true
+    _ => false
+  }
+  assert_true(raised)
+  assert_false(rt.take_raw_compute("slot_err"))
+  assert_eq(rt.audit_invariants(), [])
+}

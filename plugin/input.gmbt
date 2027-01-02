@@ -1,0 +1,672 @@
+///|
+fn input_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    "cambium::input",
+    keys=[
+      @schema.AttrKeySpec::new(
+        "key",
+        Str,
+        doc="Field name acting as the lookup key for keyed input tables (omitting `key` generates an auto-allocated `<Name>Id` handle).",
+      ),
+      @schema.AttrKeySpec::new(
+        "durability",
+        Enum(choices=["low", "medium", "high"]),
+        doc="Default `Durability` for all fields of this input struct (`low`, `medium`, or `high`).",
+      ),
+      @schema.AttrKeySpec::new(
+        "high",
+        CsvList,
+        doc="Overrides listed fields with `Durability::High`.",
+      ),
+      @schema.AttrKeySpec::new(
+        "medium",
+        CsvList,
+        doc="Overrides listed fields with `Durability::Medium`.",
+      ),
+      @schema.AttrKeySpec::new(
+        "low",
+        CsvList,
+        doc="Overrides listed fields with `Durability::Low`.",
+      ),
+      @schema.AttrKeySpec::new(
+        "handle",
+        Str,
+        doc="Custom name for the generated handle struct (defaults to `<Name>Id`).",
+      ),
+      @schema.AttrKeySpec::new(
+        "pkg",
+        Str,
+        doc="Custom import alias for `graft-contrib/cambium` (defaults to `cambium`).",
+      ),
+    ],
+  )
+}
+
+///|
+fn validate_input_methods(
+  name : String,
+  handle_name : String,
+  fields : Array[@elab.FieldView],
+  span : @elab.Span,
+) -> Unit raise @elab.ElabFail {
+  let claimed_handle : Map[String, String] = Map([])
+  for m in ["raw", "snapshot", "remove", "is_live"] {
+    claimed_handle[m] = "lifecycle method"
+  }
+  for f in fields {
+    let tag = "field '\{f.name}'"
+    for m in [f.name, "try_\{f.name}", "set_\{f.name}"] {
+      match claimed_handle.get(m) {
+        Some(prev) =>
+          raise fail_plugin(
+            "cambium::input on '\{name}': synthesized method '\{handle_name}::\{m}' collides between \{prev} and \{tag}",
+            span~,
+          )
+        None => claimed_handle[m] = tag
+      }
+    }
+  }
+}
+
+///|
+fn emit_input_struct(
+  name : String,
+  handle_name : String,
+  is_pub : Bool,
+  explicit_pkg : String?,
+  slot_key : String,
+  fields : Array[@elab.FieldView],
+  default_dur : String,
+  field_durs : Map[String, String],
+) -> @elab.Quote {
+  let name_id = raw_id(name)
+  let handle_id = raw_id(handle_name)
+  let slot_ty = raw_id("CambiumInputSlot_\{name}")
+  let err_ty = raw_id("CambiumInputErr_\{name}")
+  let slot_fn = raw_id("__cambium_input_slot_\{name}")
+  let vis = vis_q(is_pub)
+  let hvis = handle_vis_q(is_pub)
+  let input_ty = cambium_sym(explicit_pkg, "Input")
+  let rt_ty = cambium_sym(explicit_pkg, "Runtime")
+  let dur_ty = cambium_sym(explicit_pkg, "Durability")
+  let err_sym = cambium_sym(explicit_pkg, "CambiumError")
+  let default_dur_q = cambium_dur(explicit_pkg, default_dur)
+  let slot_key_lit = @elab.Lit::str(slot_key)
+  let live_name_lit = @elab.Lit::str("\{name}.$live")
+  let mismatch_lit = @elab.Lit::str(
+    "cambium::input slot mismatch for '\{name}'",
+  )
+  let name_lit = @elab.Lit::str(name)
+
+  let slot_fields : Array[@elab.Quote] = []
+  let slot_inits : Array[@elab.Quote] = []
+  let new_params : Array[@elab.Quote] = []
+  let new_sets : Array[@elab.Quote] = []
+  let create_args : Array[@elab.Quote] = []
+  let snap_guards : Array[@elab.Quote] = []
+  let snap_fields : Array[@elab.Quote] = []
+  let remove_stmts : Array[@elab.Quote] = []
+  for f in fields {
+    let fid = raw_id(f.name)
+    let ffid = raw_id("f_\{f.name}")
+    let tmp_id = raw_id("__cambium_f_\{f.name}")
+    let fty = f.ty
+    let dur_q = cambium_dur(
+      explicit_pkg,
+      field_durs.get(f.name).unwrap_or(default_dur),
+    )
+    let fname_lit = @elab.Lit::str("\{name}.\{f.name}")
+    slot_fields.push(@graft.quote! { $ffid : $input_ty[Int32, $fty] })
+    slot_inits.push(
+      @graft.quote! { $ffid: __cambium_rt.new_input(name=$fname_lit, durability=$dur_q), },
+    )
+    new_params.push(@graft.quote! { $fid~ : $fty, })
+    new_sets.push(
+      @graft.quote! { let _ = __cambium_slot.$ffid.set(__cambium_id, $fid) },
+    )
+    create_args.push(@graft.quote! { $fid=self.$fid })
+    snap_guards.push(
+      @graft.quote! {
+        guard __cambium_slot.$ffid.get(self.raw) is Some($tmp_id) else {
+            return None
+          }
+      },
+    )
+    snap_fields.push(@graft.quote! { $fid: $tmp_id })
+    remove_stmts.push(
+      @graft.quote! { let _ = __cambium_slot.$ffid.remove(self.raw) },
+    )
+  }
+
+  let sink = ItemSink::new(is_pub)
+  sink.push(
+    @graft.quote! {
+      #derive(Compare, Eq, Hash, Debug)
+      $(hvis)struct $handle_id {
+        raw : Int32
+      }
+    },
+    doc="Compact tracked input handle for `\{name}`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $handle_id::raw(self : $handle_id) -> Int32 {
+        self.raw
+      }
+    },
+    doc="Returns the raw zero-based identifier of this `\{name}` input.",
+  )
+  sink.push(
+    @graft.quote! {
+      priv struct $slot_ty {
+        mut next_id : Int32
+        live : $input_ty[Int32, Bool]
+        $*(slot_fields, "\n  ")
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      priv suberror $err_ty {
+        $err_ty($slot_ty)
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      fn $slot_fn(__cambium_rt : $rt_ty) -> $slot_ty {
+        match __cambium_rt.get_or_init_slot($slot_key_lit, () => {
+          $err_ty({
+              next_id: 0,
+              live: __cambium_rt.new_input(name=$live_name_lit, durability=$default_dur_q),
+              $*(slot_inits, "\n        ")
+          })
+        }) {
+          $err_ty(__cambium_s) => __cambium_s
+          _ => abort($mismatch_lit)
+        }
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::new(
+        $*(new_params, "\n  ")
+      ) using (__cambium_rt : $rt_ty) -> $handle_id raise $err_sym {
+        let __cambium_slot = $slot_fn(__cambium_rt)
+        let __cambium_id = __cambium_slot.next_id
+        __cambium_slot.next_id += 1
+        let _ = __cambium_rt.batch(() => {
+          let _ = __cambium_slot.live.set(__cambium_id, true)
+          $*(new_sets, "\n    ")
+        })
+        { raw: __cambium_id }
+      }
+    },
+    doc="Allocates a new `\{name}` input in ambient `Runtime`, initializing all fields atomically.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::create(
+        self : $name_id,
+      ) using (__cambium_rt : $rt_ty) -> $handle_id raise $err_sym {
+        $name_id::new($*(create_args, ", "))
+      }
+    },
+    doc="Inserts `self` as a new `\{name}` input in ambient `Runtime`.",
+  )
+  for f in fields {
+    let fid = raw_id(f.name)
+    let try_fid = raw_id("try_\{f.name}")
+    let set_fid = raw_id("set_\{f.name}")
+    let ffid = raw_id("f_\{f.name}")
+    let fty = f.ty
+    sink.push(
+      @graft.quote! {
+        $(vis)fn $handle_id::$try_fid(
+          self : $handle_id,
+        ) using (__cambium_rt : $rt_ty) -> $fty? {
+          $slot_fn(__cambium_rt).$ffid.get(self.raw)
+        }
+      },
+      doc="Reads field `\{f.name}` of `\{name}`, recording a dependency solely on this field.",
+    )
+    sink.push(
+      @graft.quote! {
+        $(vis)fn $handle_id::$fid(
+          self : $handle_id,
+        ) using (__cambium_rt : $rt_ty) -> $fty {
+          match $slot_fn(__cambium_rt).$ffid.get(self.raw) {
+            Some(__cambium_v) => __cambium_v
+            None => abort("cambium::input " + $name_lit + " #" + self.raw.to_string() + " has been removed")
+          }
+        }
+      },
+      doc="Reads field `\{f.name}` of `\{name}`, recording a dependency solely on this field.",
+    )
+    sink.push(
+      @graft.quote! {
+        $(vis)fn $handle_id::$set_fid(
+          self : $handle_id,
+          value : $fty,
+          durability? : $dur_ty,
+        ) using (__cambium_rt : $rt_ty) -> Bool raise $err_sym {
+          $slot_fn(__cambium_rt).$ffid.set(self.raw, value, durability?)
+        }
+      },
+      doc="Updates field `\{f.name}` of `\{name}` independently of other fields.",
+    )
+  }
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $handle_id::snapshot(
+        self : $handle_id,
+      ) using (__cambium_rt : $rt_ty) -> $name_id? {
+        let __cambium_slot = $slot_fn(__cambium_rt)
+        $*(snap_guards, "\n  ")
+        Some({ $*(snap_fields, ", ") })
+      }
+    },
+    doc="Reads all fields of `\{name}` into a snapshot struct, returning `None` if removed.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $handle_id::is_live(
+        self : $handle_id,
+      ) using (__cambium_rt : $rt_ty) -> Bool {
+        $slot_fn(__cambium_rt).live.get(self.raw) is Some(true)
+      }
+    },
+    doc="Returns `true` while this `\{name}` input is live in ambient `Runtime`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $handle_id::remove(
+        self : $handle_id,
+      ) using (__cambium_rt : $rt_ty) -> Bool raise $err_sym {
+        let __cambium_slot = $slot_fn(__cambium_rt)
+        let mut __cambium_removed = false
+        let _ = __cambium_rt.batch(() => {
+          if __cambium_slot.live.remove(self.raw) {
+            __cambium_removed = true
+          }
+          $*(remove_stmts, "\n    ")
+        })
+        __cambium_removed
+      }
+    },
+    doc="Atomically removes all fields of this `\{name}` input from ambient `Runtime`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::ids() using (__cambium_rt : $rt_ty) -> Array[$handle_id] {
+        $slot_fn(__cambium_rt).live.keys().map(__cambium_k => { raw: __cambium_k })
+      }
+    },
+    doc="Returns all live `\{handle_name}` handles in ambient `Runtime`, recording a key-set dependency.",
+  )
+
+  sink.finish()
+}
+
+///|
+fn validate_keyed_input_methods(
+  name : String,
+  value_fields : Array[@elab.FieldView],
+  span : @elab.Span,
+) -> Unit raise @elab.ElabFail {
+  let claimed : Map[String, String] = Map([])
+  for m in ["set", "snapshot"] {
+    claimed[m] = "lifecycle method"
+  }
+  for f in value_fields {
+    let tag = "field '\{f.name}'"
+    for m in [
+      f.name,
+      "\{f.name}_or",
+      "set_\{f.name}",
+      "remove_\{f.name}",
+      "\{f.name}_keys",
+    ] {
+      match claimed.get(m) {
+        Some(prev) =>
+          raise fail_plugin(
+            "cambium::input on '\{name}': synthesized method '\{name}::\{m}' collides between \{prev} and \{tag}",
+            span~,
+          )
+        None => claimed[m] = tag
+      }
+    }
+  }
+}
+
+///|
+fn emit_keyed_input_struct(
+  name : String,
+  is_pub : Bool,
+  explicit_pkg : String?,
+  slot_key : String,
+  key_field : @elab.FieldView,
+  value_fields : Array[@elab.FieldView],
+  default_dur : String,
+  field_durs : Map[String, String],
+) -> @elab.Quote {
+  let name_id = raw_id(name)
+  let slot_ty = raw_id("CambiumInputSlot_\{name}")
+  let err_ty = raw_id("CambiumInputErr_\{name}")
+  let slot_fn = raw_id("__cambium_input_slot_\{name}")
+  let vis = vis_q(is_pub)
+  let input_ty = cambium_sym(explicit_pkg, "Input")
+  let rt_ty = cambium_sym(explicit_pkg, "Runtime")
+  let dur_ty = cambium_sym(explicit_pkg, "Durability")
+  let err_sym = cambium_sym(explicit_pkg, "CambiumError")
+  let key_id = raw_id(key_field.name)
+  let key_ty = key_field.ty
+  let slot_key_lit = @elab.Lit::str(slot_key)
+  let mismatch_lit = @elab.Lit::str(
+    "cambium::input slot mismatch for '\{name}'",
+  )
+
+  let slot_fields : Array[@elab.Quote] = []
+  let slot_inits : Array[@elab.Quote] = []
+  let set_stmts : Array[@elab.Quote] = []
+  let snap_guards : Array[@elab.Quote] = []
+  let snap_fields : Array[@elab.Quote] = [@graft.quote! { $key_id: key }]
+  for f in value_fields {
+    let fid = raw_id(f.name)
+    let ffid = raw_id("f_\{f.name}")
+    let tmp_id = raw_id("__cambium_f_\{f.name}")
+    let fty = f.ty
+    let dur_q = cambium_dur(
+      explicit_pkg,
+      field_durs.get(f.name).unwrap_or(default_dur),
+    )
+    let fname_lit = @elab.Lit::str("\{name}.\{f.name}")
+    slot_fields.push(@graft.quote! { $ffid : $input_ty[$key_ty, $fty] })
+    slot_inits.push(
+      @graft.quote! { $ffid: __cambium_rt.new_input(name=$fname_lit, durability=$dur_q), },
+    )
+    set_stmts.push(
+      @graft.quote! {
+        if __cambium_slot.$ffid.set(self.$key_id, self.$fid) {
+              __cambium_changed = true
+            }
+      },
+    )
+    snap_guards.push(
+      @graft.quote! {
+        guard __cambium_slot.$ffid.get(key) is Some($tmp_id) else {
+            return None
+          }
+      },
+    )
+    snap_fields.push(@graft.quote! { $fid: $tmp_id })
+  }
+
+  let sink = ItemSink::new(is_pub)
+  sink.push(
+    @graft.quote! {
+      priv struct $slot_ty {
+        $*(slot_fields, "\n  ")
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      priv suberror $err_ty {
+        $err_ty($slot_ty)
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      fn $slot_fn(__cambium_rt : $rt_ty) -> $slot_ty {
+        match __cambium_rt.get_or_init_slot($slot_key_lit, () => {
+          $err_ty({
+              $*(slot_inits, "\n        ")
+          })
+        }) {
+          $err_ty(__cambium_s) => __cambium_s
+          _ => abort($mismatch_lit)
+        }
+      }
+    },
+  )
+  for f in value_fields {
+    let fid = raw_id(f.name)
+    let or_fid = raw_id("\{f.name}_or")
+    let set_fid = raw_id("set_\{f.name}")
+    let rem_fid = raw_id("remove_\{f.name}")
+    let keys_fid = raw_id("\{f.name}_keys")
+    let ffid = raw_id("f_\{f.name}")
+    let fty = f.ty
+    sink.push(
+      @graft.quote! {
+        $(vis)fn $name_id::$fid(
+          key : $key_ty,
+        ) using (__cambium_rt : $rt_ty) -> $fty? {
+          $slot_fn(__cambium_rt).$ffid.get(key)
+        }
+      },
+      doc="Reads field `\{f.name}` for `key`, recording a dependency solely on this field.",
+    )
+    sink.push(
+      @graft.quote! {
+        $(vis)fn $name_id::$or_fid(
+          key : $key_ty,
+          default : $fty,
+        ) using (__cambium_rt : $rt_ty) -> $fty {
+          $slot_fn(__cambium_rt).$ffid.get_or(key, default)
+        }
+      },
+      doc="Reads field `\{f.name}` for `key` or returns `default`, recording a dependency solely on this field.",
+    )
+    sink.push(
+      @graft.quote! {
+        $(vis)fn $name_id::$set_fid(
+          key : $key_ty,
+          value : $fty,
+          durability? : $dur_ty,
+        ) using (__cambium_rt : $rt_ty) -> Bool raise $err_sym {
+          $slot_fn(__cambium_rt).$ffid.set(key, value, durability?)
+        }
+      },
+      doc="Updates field `\{f.name}` for `key` independently of other fields.",
+    )
+    sink.push(
+      @graft.quote! {
+        $(vis)fn $name_id::$rem_fid(
+          key : $key_ty,
+        ) using (__cambium_rt : $rt_ty) -> Bool raise $err_sym {
+          $slot_fn(__cambium_rt).$ffid.remove(key)
+        }
+      },
+      doc="Removes field `\{f.name}` for `key`.",
+    )
+    sink.push(
+      @graft.quote! {
+        $(vis)fn $name_id::$keys_fid() using (__cambium_rt : $rt_ty) -> Array[$key_ty] {
+          $slot_fn(__cambium_rt).$ffid.keys()
+        }
+      },
+      doc="Returns all live keys in field `\{f.name}`, recording a key-set dependency.",
+    )
+  }
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::set(
+        self : $name_id,
+      ) using (__cambium_rt : $rt_ty) -> Bool raise $err_sym {
+        let __cambium_slot = $slot_fn(__cambium_rt)
+        let mut __cambium_changed = false
+        let _ = __cambium_rt.batch(() => {
+          $*(set_stmts, "\n    ")
+        })
+        __cambium_changed
+      }
+    },
+    doc="Atomically updates all value fields of `\{name}` for `self.\{key_field.name}` in ambient `Runtime`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::snapshot(
+        key : $key_ty,
+      ) using (__cambium_rt : $rt_ty) -> $name_id? {
+        let __cambium_slot = $slot_fn(__cambium_rt)
+        $*(snap_guards, "\n  ")
+        Some({ $*(snap_fields, ", ") })
+      }
+    },
+    doc="Reads all value fields for `key` into a `\{name}` snapshot, returning `None` if any field is absent.",
+  )
+
+  sink.finish()
+}
+
+///|
+/// Attribute elaborator `#@cambium.input(...)` for decentralized incremental
+/// input structs with per-field independent dependency tracking, per-field
+/// durability overrides, atomic `batch` creation/removal, and ambient
+/// `using (rt : @cambium.Runtime)` accessors.
+#graft.decl_elab("input")
+pub fn elab_input(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (sv, args, span) = match site {
+    Attr(target=Struct(sv), args~, span~, ..) => (sv, args, span)
+    Attr(span~, ..) =>
+      raise fail_plugin("cambium::input only applies to structs", span~)
+    _ => raise fail_plugin("cambium::input only applies to structs")
+  }
+  if !sv.type_params.is_empty() {
+    raise fail_plugin(
+      "cambium::input struct '\{sv.name}' must be non-generic (found \{sv.type_params.length()} type parameter(s))",
+      span~,
+    )
+  }
+  if sv.fields.is_empty() {
+    raise fail_plugin(
+      "cambium::input struct '\{sv.name}' must declare at least one field",
+      span~,
+    )
+  }
+  let parsed = input_schema().parse(args, fields=sv.fields)
+  let default_dur = match parsed.get_str("durability") {
+    Some(raw) =>
+      match durability_ctor_name(raw) {
+        Some(c) => c
+        None =>
+          raise fail_plugin(
+            "cambium::input on '\{sv.name}': invalid durability '\{raw}' (expected low, medium, or high)",
+            span~,
+          )
+      }
+    None => "Low"
+  }
+  let field_durs : Map[String, String] = Map([])
+  for pair in [("high", "High"), ("medium", "Medium"), ("low", "Low")] {
+    apply_durability(field_durs, parsed, pair.0, pair.1, span)
+  }
+  let known_fields : Map[String, Bool] = Map([])
+  for f in sv.fields {
+    known_fields[f.name] = true
+  }
+  for pair in field_durs.to_array() {
+    if !known_fields.contains(pair.0) {
+      raise fail_plugin(
+        "cambium::input on '\{sv.name}': durability option references unknown field '\{pair.0}'",
+        span~,
+      )
+    }
+  }
+  let pkg_name = ctx.query().pkg_name()
+  let explicit_pkg = normalize_explicit_pkg(parsed.get_str("pkg"))
+  let slot_key = make_slot_key(pkg_name, sv.name, "input")
+  let is_pub = sv.vis.is_pub()
+  match parsed.get_str("key") {
+    Some(raw_key) => {
+      let key_name = raw_key.trim().to_owned()
+      if parsed.get_str("handle") is Some(_) {
+        raise fail_plugin(
+          "cambium::input on '\{sv.name}': `handle` cannot be combined with keyed mode (`key=\"\{key_name}\"`)",
+          span~,
+        )
+      }
+      let mut key_field : @elab.FieldView? = None
+      let value_fields : Array[@elab.FieldView] = []
+      for f in sv.fields {
+        if f.name == key_name {
+          key_field = Some(f)
+        } else {
+          value_fields.push(f)
+        }
+      }
+      guard key_field is Some(kf) else {
+        raise fail_plugin(
+          "cambium::input on '\{sv.name}': key option references unknown field '\{key_name}'",
+          span~,
+        )
+      }
+      if value_fields.is_empty() {
+        raise fail_plugin(
+          "cambium::input on '\{sv.name}': keyed input struct must declare at least one value field besides key '\{key_name}'",
+          span~,
+        )
+      }
+      if field_durs.contains(key_name) {
+        raise fail_plugin(
+          "cambium::input on '\{sv.name}': durability option cannot target key field '\{key_name}'",
+          span~,
+        )
+      }
+      validate_keyed_input_methods(sv.name, value_fields, span)
+      let quote = emit_keyed_input_struct(
+        sv.name,
+        is_pub,
+        explicit_pkg,
+        slot_key,
+        kf,
+        value_fields,
+        default_dur,
+        field_durs,
+      )
+      parsed.record_ide(ctx, target=Struct(sv))
+      let detail = "keyed input(\{sv.name}[key=\{key_name}], \{value_fields.length()} field(s))"
+      @elab.DeclOut::items(quote, detail~)
+    }
+    None => {
+      let handle_name = match parsed.get_str("handle") {
+        Some(h) if !h.trim().is_empty() => h.trim().to_owned()
+        _ => "\{sv.name}Id"
+      }
+      if handle_name == sv.name {
+        raise fail_plugin(
+          "cambium::input on '\{sv.name}': handle name '\{handle_name}' collides with the struct name",
+          span~,
+        )
+      }
+      validate_input_methods(sv.name, handle_name, sv.fields, span)
+      let quote = emit_input_struct(
+        sv.name,
+        handle_name,
+        is_pub,
+        explicit_pkg,
+        slot_key,
+        sv.fields,
+        default_dur,
+        field_durs,
+      )
+      parsed.record_ide(ctx, target=Struct(sv))
+      let detail = "input(\{sv.name} -> \{handle_name}, \{sv.fields.length()} field(s))"
+      @elab.DeclOut::items(quote, detail~)
+    }
+  }
+}
+
+///|
+/// Cursor-time LSP completions, hovers, and semantic tokens for `#@cambium.input(...)`.
+#graft.ide_elab("input")
+pub fn ide_input(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  input_schema().ide(ctx, site)
+}

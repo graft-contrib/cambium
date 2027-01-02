@@ -1,0 +1,226 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/cambium"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub suberror CambiumError {
+  Cycle(Array[String])
+  MutationDuringQuery(String)
+  Cancelled
+  FixpointLimitExceeded(String, Int32)
+}
+pub impl Show for CambiumError
+
+// Types and methods
+type Accumulator[T]
+pub fn[K : Eq + Hash, V, T] Accumulator::accumulated(Self[T], Memo[K, V], K) -> Array[T] raise CambiumError
+pub fn[K : Eq + Hash, V, T] Accumulator::accumulated_direct(Self[T], Memo[K, V], K) -> Array[T] raise CambiumError
+pub fn[T : Eq] Accumulator::push(Self[T], T) -> Unit
+pub fn[T : Eq] Accumulator::push_all(Self[T], ArrayView[T]) -> Unit
+
+#derive(@debug.Debug)
+type CancelToken
+pub fn CancelToken::cancel(Self) -> Unit
+pub fn CancelToken::is_cancelled(Self) -> Bool
+pub fn CancelToken::new() -> Self
+pub fn CancelToken::reset(Self) -> Unit
+
+#derive(Eq, @debug.Debug)
+pub(all) struct DepInfo {
+  label : String
+  changed_at : Revision
+  durability : Durability
+  stale : Bool
+}
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+pub(all) enum Durability {
+  Low
+  Medium
+  High
+}
+pub fn Durability::max(Self, Self) -> Self
+pub fn Durability::min(Self, Self) -> Self
+pub fn Durability::rank(Self) -> Int32
+pub impl Show for Durability
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+type EntityId
+pub fn EntityId::raw(Self) -> Int32
+
+type EntityTable[K, V]
+pub fn[K : Eq + Hash, V : Eq] EntityTable::create(Self[K, V], K, V) -> EntityId raise CambiumError
+pub fn[K, V] EntityTable::get(Self[K, V], EntityId) -> V?
+pub fn[K, V] EntityTable::is_live(Self[K, V], EntityId) -> Bool
+pub fn[K, V] EntityTable::key_of(Self[K, V], EntityId) -> K?
+pub fn[K, V] EntityTable::length(Self[K, V]) -> Int32
+pub fn[K, V] EntityTable::live_length(Self[K, V]) -> Int32
+pub fn[K : Eq + Hash, V] EntityTable::remove(Self[K, V], K) -> Bool raise CambiumError
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Event {
+  DidSetInput(name~ : String, revision~ : Revision, durability~ : Durability)
+  WillExecute(query~ : String)
+  DidValidateMemo(query~ : String, via_durability~ : Bool)
+  DidEarlyCutoff(query~ : String)
+  DidRecompute(query~ : String, revision~ : Revision)
+  DidDetectCycle(chain~ : Array[String])
+  DidRecoverCycle(query~ : String, iterations~ : Int32)
+  DidCancel
+  DidSweep(stats~ : SweepStats)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ExplainReport {
+  query : String
+  initialized : Bool
+  verified_at : Revision
+  changed_at : Revision
+  durability : Durability
+  stale : Bool
+  reason : String
+  deps : Array[DepInfo]
+}
+
+type Input[K, V]
+pub fn[K, V] Input::clear(Self[K, V]) -> Unit raise CambiumError
+pub fn[K : Eq + Hash, V] Input::contains(Self[K, V], K) -> Bool
+pub fn[K : Eq + Hash, V] Input::durability(Self[K, V], K) -> Durability?
+pub fn[K, V] Input::export_entries(Self[K, V]) -> Array[(K, V, Durability)]
+pub fn[K : Eq + Hash, V] Input::get(Self[K, V], K) -> V?
+pub fn[K : Eq + Hash, V] Input::get_or(Self[K, V], K, V) -> V
+pub fn[K, V] Input::keys(Self[K, V]) -> Array[K]
+pub fn[K, V] Input::length(Self[K, V]) -> Int32
+pub fn[K, V] Input::live_length(Self[K, V]) -> Int32
+pub fn[K : Eq + Hash, V] Input::remove(Self[K, V], K) -> Bool raise CambiumError
+pub fn[K : Eq + Hash, V : Eq] Input::restore_entries(Self[K, V], Array[(K, V, Durability)]) -> Int32 raise CambiumError
+pub fn[K : Eq + Hash, V : Eq] Input::set(Self[K, V], K, V, durability? : Durability) -> Bool raise CambiumError
+pub fn[K : Eq + Hash, V] Input::set_durability(Self[K, V], K, Durability) -> Bool raise CambiumError
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+type InternId
+pub fn InternId::raw(Self) -> Int32
+
+type Interner[V]
+pub fn[V : Eq + Hash] Interner::contains(Self[V], V) -> Bool
+pub fn[V : Eq + Hash] Interner::get(Self[V], V) -> InternId?
+pub fn[V : Eq + Hash] Interner::intern(Self[V], V) -> InternId
+pub fn[V] Interner::length(Self[V]) -> Int32
+pub fn[V] Interner::lookup(Self[V], InternId) -> V
+pub fn[V] Interner::try_lookup(Self[V], InternId) -> V?
+
+type Memo[K, V]
+pub fn[K : Eq + Hash, V] Memo::changed_at(Self[K, V], K) -> Revision?
+pub fn[K, V] Memo::clear(Self[K, V]) -> Unit raise CambiumError
+pub fn[K : Eq + Hash, V] Memo::durability_of(Self[K, V], K) -> Durability?
+pub fn[K : Eq + Hash, V] Memo::evict(Self[K, V], K) -> Bool raise CambiumError
+pub fn[K : Eq + Hash, V] Memo::explain(Self[K, V], K) -> ExplainReport
+pub fn[K : Eq + Hash, V] Memo::get(Self[K, V], K) -> V raise CambiumError
+pub fn[K : Eq + Hash, V] Memo::is_cached(Self[K, V], K) -> Bool
+pub fn[K, V] Memo::length(Self[K, V]) -> Int32
+pub fn[K : Eq + Hash, V] Memo::peek(Self[K, V], K) -> V?
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+type Revision
+pub fn Revision::as_int64(Self) -> Int64
+pub fn Revision::saturating_sub(Self, Int64) -> Self
+pub impl Show for Revision
+
+type Runtime
+pub fn Runtime::audit_invariants(Self) -> Array[String]
+pub fn Runtime::batch(Self, () -> Unit raise CambiumError) -> Bool raise CambiumError
+pub fn Runtime::check_cancelled(Self) -> Unit raise CambiumError
+pub fn Runtime::clear_caches(Self) -> Unit raise CambiumError
+pub fn Runtime::clear_cancel_token(Self) -> Unit
+pub fn Runtime::clear_observer(Self) -> Unit
+pub fn Runtime::dump_dot(Self) -> String
+pub fn Runtime::export_snapshot(Self) -> RuntimeSnapshot
+pub fn Runtime::get_or_init_slot(Self, String, () -> Error) -> Error
+pub fn Runtime::is_in_query(Self) -> Bool
+pub fn Runtime::last_changed_at(Self, Durability) -> Revision
+pub fn Runtime::new() -> Self
+pub fn[T] Runtime::new_accumulator(Self, name? : String) -> Accumulator[T]
+pub fn[K : Eq + Hash, V] Runtime::new_entity_table(Self, name? : String, durability? : Durability) -> EntityTable[K, V]
+pub fn[K : Eq + Hash, V] Runtime::new_input(Self, name? : String, durability? : Durability) -> Input[K, V]
+pub fn[V : Eq + Hash] Runtime::new_interner(Self) -> Interner[V]
+pub fn[K : Eq + Hash, V : Eq] Runtime::new_memo(Self, name? : String, lru_capacity? : Int32, (K) -> V raise CambiumError) -> Memo[K, V]
+pub fn[K : Eq + Hash, V : Eq] Runtime::new_memo_fixpoint(Self, name? : String, lru_capacity? : Int32, initial~ : (K) -> V, max_iterations? : Int32, (K) -> V raise CambiumError) -> Memo[K, V]
+pub fn[K : Eq + Hash, V] Runtime::new_memo_fixpoint_with_eq(Self, name? : String, lru_capacity? : Int32, initial~ : (K) -> V, eq~ : (V, V) -> Bool, max_iterations? : Int32, (K) -> V raise CambiumError) -> Memo[K, V]
+pub fn[K : Eq + Hash, V] Runtime::new_memo_no_cutoff(Self, name? : String, lru_capacity? : Int32, (K) -> V raise CambiumError) -> Memo[K, V]
+pub fn[K : Eq + Hash, V] Runtime::new_memo_with_eq(Self, name? : String, lru_capacity? : Int32, eq~ : (V, V) -> Bool, (K) -> V raise CambiumError) -> Memo[K, V]
+pub fn[K : Eq + Hash, V : Eq] Runtime::new_memo_with_recovery(Self, name? : String, lru_capacity? : Int32, recover~ : (K, Array[String]) -> V, (K) -> V raise CambiumError) -> Memo[K, V]
+pub fn Runtime::next_disambiguator(Self, String) -> Int32
+pub fn Runtime::reset_stats(Self) -> Unit
+pub fn Runtime::revision(Self) -> Revision
+pub fn Runtime::seed_revision(Self, Revision) -> Unit raise CambiumError
+pub fn Runtime::set_cancel_token(Self, CancelToken) -> Unit
+pub fn Runtime::set_observer(Self, (Event) -> Unit) -> Unit
+pub fn Runtime::slot_count(Self) -> Int32
+pub fn Runtime::stats(Self) -> Stats
+pub fn Runtime::sweep(Self, min_revision? : Revision) -> SweepStats raise CambiumError
+pub fn Runtime::sweep_older_than(Self, Int64) -> SweepStats raise CambiumError
+pub fn Runtime::take_raw_compute(Self, String) -> Bool
+pub fn[T] Runtime::untracked(Self, () -> T raise CambiumError) -> T raise CambiumError
+pub fn[T] Runtime::with_cancel_token(Self, CancelToken, () -> T raise CambiumError) -> T raise CambiumError
+pub fn[T] Runtime::with_raw_compute(Self, String, () -> T raise CambiumError) -> T raise CambiumError
+
+#derive(Eq, @debug.Debug)
+pub(all) struct RuntimeSnapshot {
+  revision : Revision
+  last_changed_low : Revision
+  last_changed_medium : Revision
+  last_changed_high : Revision
+  nodes : Array[SnapshotNode]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SnapshotNode {
+  kind : SnapshotNodeKind
+  table : String
+  label : String
+  changed_at : Revision
+  verified_at : Revision
+  durability : Durability
+  live : Bool
+  deps : Array[String]
+}
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+pub(all) enum SnapshotNodeKind {
+  Input
+  Memo
+  Entity
+  Accumulator
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Stats {
+  recomputations : Int32
+  cache_hits : Int32
+  durability_skips : Int32
+  deep_verifications : Int32
+  early_cutoffs : Int32
+  input_changes : Int32
+  cancellations : Int32
+  cycle_recoveries : Int32
+  fixpoint_iterations : Int32
+  sweeps : Int32
+}
+pub fn Stats::zero() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SweepStats {
+  evicted_memos : Int32
+  evicted_inputs : Int32
+  evicted_entities : Int32
+}
+
+// Type aliases
+
+// Traits

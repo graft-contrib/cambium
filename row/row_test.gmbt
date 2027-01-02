@@ -1,0 +1,597 @@
+///|
+pub(all) struct CompilerInputSchema {
+  sources : (String, String)
+  flags : (String, Bool)
+}
+
+///|
+test "QueryDb over NamedTuple rows and FromStruct[T] schema projection with All and Match Types" {
+  let rt = @cambium.Runtime::new()
+  assert_eq(
+    @row.schema_field_names[CompilerInputSchema](),
+    ["sources", "flags"],
+  )
+
+  let inputs = @row.build_inputs_from_struct[CompilerInputSchema](rt)
+  let lex = rt.new_memo(
+    name="lex",
+    file => {
+      let s = inputs.sources.get_or(file, "")
+      let out : Array[String] = []
+      for p in s.split(" ") {
+        let t = p.to_owned().trim().to_owned()
+        if !t.is_empty() {
+          out.push(t)
+        }
+      }
+      out
+    },
+  )
+  let score = rt.new_memo(
+    name="score",
+    file => {
+      let n = lex.get(file).length()
+      if inputs.flags.get_or("strict", false) { n * 10 } else { n }
+    },
+  )
+  let db = @row.QueryDb::new(rt, inputs, #(lex = lex, score = score))
+
+  assert_true(
+    @row.set_input[#(
+      sources : @cambium.Input[String, String],
+      flags : @cambium.Input[String, Bool],
+    ), #(
+      lex : @cambium.Memo[String, Array[String]],
+      score : @cambium.Memo[String, Int32],
+    ), "sources"](db, "a.mbt", "let x = 1"),
+  )
+  assert_true(
+    @row.set_input_durability[#(
+      sources : @cambium.Input[String, String],
+      flags : @cambium.Input[String, Bool],
+    ), #(
+      lex : @cambium.Memo[String, Array[String]],
+      score : @cambium.Memo[String, Int32],
+    ), "flags"](db, "strict", true, @cambium.Durability::High),
+  )
+  assert_eq(
+    @row.get_input[#(
+      sources : @cambium.Input[String, String],
+      flags : @cambium.Input[String, Bool],
+    ), #(
+      lex : @cambium.Memo[String, Array[String]],
+      score : @cambium.Memo[String, Int32],
+    ), "sources"](db, "a.mbt"),
+    Some("let x = 1"),
+  )
+  assert_eq(
+    @row.eval[#(
+      sources : @cambium.Input[String, String],
+      flags : @cambium.Input[String, Bool],
+    ), #(
+      lex : @cambium.Memo[String, Array[String]],
+      score : @cambium.Memo[String, Int32],
+    ), "score"](db, "a.mbt"),
+    40,
+  )
+
+  // Whitespace edit hits early cutoff on `lex` and skips `score`.
+  let cutoffs_before = @row.stats_row[#(
+    sources : @cambium.Input[String, String],
+    flags : @cambium.Input[String, Bool],
+  ), #(
+    lex : @cambium.Memo[String, Array[String]],
+    score : @cambium.Memo[String, Int32],
+  )](db).early_cutoffs
+  let _ = @row.set_input[#(
+    sources : @cambium.Input[String, String],
+    flags : @cambium.Input[String, Bool],
+  ), #(
+    lex : @cambium.Memo[String, Array[String]],
+    score : @cambium.Memo[String, Int32],
+  ), "sources"](db, "a.mbt", "  let   x   =  1 ")
+  assert_eq(
+    @row.eval[#(
+      sources : @cambium.Input[String, String],
+      flags : @cambium.Input[String, Bool],
+    ), #(
+      lex : @cambium.Memo[String, Array[String]],
+      score : @cambium.Memo[String, Int32],
+    ), "score"](db, "a.mbt"),
+    40,
+  )
+  assert_true(
+    @row.stats_row[#(
+      sources : @cambium.Input[String, String],
+      flags : @cambium.Input[String, Bool],
+    ), #(
+      lex : @cambium.Memo[String, Array[String]],
+      score : @cambium.Memo[String, Int32],
+    )](db).early_cutoffs >
+      cutoffs_before,
+  )
+
+  // Sub-database row projections via `@tuple.Pick` share underlying tables.
+  let narrow = @row.pick_inputs[#(
+    sources : @cambium.Input[String, String],
+    flags : @cambium.Input[String, Bool],
+  ), #(
+    lex : @cambium.Memo[String, Array[String]],
+    score : @cambium.Memo[String, Int32],
+  ), ("sources",)](db)
+  let narrow_q = @row.pick_queries[#(
+    sources : @cambium.Input[String, String],
+  ), #(
+    lex : @cambium.Memo[String, Array[String]],
+    score : @cambium.Memo[String, Int32],
+  ), ("score",)](narrow)
+  assert_eq(
+    @row.eval[#(sources : @cambium.Input[String, String]), #(
+      score : @cambium.Memo[String, Int32],
+    ), "score"](narrow_q, "a.mbt"),
+    40,
+  )
+
+  // Explain and sweep_all.
+  let report = @row.explain_query[#(
+    sources : @cambium.Input[String, String],
+    flags : @cambium.Input[String, Bool],
+  ), #(
+    lex : @cambium.Memo[String, Array[String]],
+    score : @cambium.Memo[String, Int32],
+  ), "score"](db, "a.mbt")
+  assert_true(report.initialized)
+  assert_false(report.stale)
+  let _ = @row.sweep_all(db)
+  assert_eq(rt.audit_invariants(), [])
+}
+
+///|
+test "QueryDb peek_query, get_input_or, evict_query, and anonymous NamedTuple build_inputs" {
+  let rt = @cambium.Runtime::new()
+  let inputs = @row.build_inputs[#(
+    files : (String, String),
+    versions : (String, Int32),
+  )](rt)
+  let line_count = rt.new_memo(
+    name="line_count",
+    file => {
+      let text = inputs.files.get_or(file, "")
+      let mut n : Int32 = 1
+      for ch in text {
+        if ch == '\n' {
+          n += 1
+        }
+      }
+      n
+    },
+  )
+  let weighted = rt.new_memo(
+    name="weighted",
+    file => { line_count.get(file) * inputs.versions.get_or(file, 1) },
+  )
+  let db = @row.QueryDb::new(
+    rt,
+    inputs,
+    #(line_count = line_count, weighted = weighted),
+  )
+
+  assert_eq(
+    @row.get_input_or[#(
+      files : @cambium.Input[String, String],
+      versions : @cambium.Input[String, Int32],
+    ), #(
+      line_count : @cambium.Memo[String, Int32],
+      weighted : @cambium.Memo[String, Int32],
+    ), "files"](db, "missing.mbt", "none"),
+    "none",
+  )
+  let _ = @row.set_input[#(
+    files : @cambium.Input[String, String],
+    versions : @cambium.Input[String, Int32],
+  ), #(
+    line_count : @cambium.Memo[String, Int32],
+    weighted : @cambium.Memo[String, Int32],
+  ), "files"](db, "a.mbt", "line1\nline2\nline3")
+  let _ = @row.set_input[#(
+    files : @cambium.Input[String, String],
+    versions : @cambium.Input[String, Int32],
+  ), #(
+    line_count : @cambium.Memo[String, Int32],
+    weighted : @cambium.Memo[String, Int32],
+  ), "versions"](db, "a.mbt", 2)
+  assert_eq(
+    @row.peek_query[#(
+      files : @cambium.Input[String, String],
+      versions : @cambium.Input[String, Int32],
+    ), #(
+      line_count : @cambium.Memo[String, Int32],
+      weighted : @cambium.Memo[String, Int32],
+    ), "weighted"](db, "a.mbt"),
+    None,
+  )
+  assert_eq(
+    @row.eval[#(
+      files : @cambium.Input[String, String],
+      versions : @cambium.Input[String, Int32],
+    ), #(
+      line_count : @cambium.Memo[String, Int32],
+      weighted : @cambium.Memo[String, Int32],
+    ), "weighted"](db, "a.mbt"),
+    6,
+  )
+  assert_eq(
+    @row.peek_query[#(
+      files : @cambium.Input[String, String],
+      versions : @cambium.Input[String, Int32],
+    ), #(
+      line_count : @cambium.Memo[String, Int32],
+      weighted : @cambium.Memo[String, Int32],
+    ), "weighted"](db, "a.mbt"),
+    Some(6),
+  )
+
+  assert_true(
+    @row.evict_query[#(
+      files : @cambium.Input[String, String],
+      versions : @cambium.Input[String, Int32],
+    ), #(
+      line_count : @cambium.Memo[String, Int32],
+      weighted : @cambium.Memo[String, Int32],
+    ), "weighted"](db, "a.mbt"),
+  )
+  assert_eq(
+    @row.peek_query[#(
+      files : @cambium.Input[String, String],
+      versions : @cambium.Input[String, Int32],
+    ), #(
+      line_count : @cambium.Memo[String, Int32],
+      weighted : @cambium.Memo[String, Int32],
+    ), "weighted"](db, "a.mbt"),
+    None,
+  )
+  assert_eq(
+    @row.eval[#(
+      files : @cambium.Input[String, String],
+      versions : @cambium.Input[String, Int32],
+    ), #(
+      line_count : @cambium.Memo[String, Int32],
+      weighted : @cambium.Memo[String, Int32],
+    ), "weighted"](db, "a.mbt"),
+    6,
+  )
+  assert_eq(rt.audit_invariants(), [])
+}
+
+///|
+/// Omits `#derive(Eq, Hash)`; structural equality and hashing
+/// are derived orphan-free via `FromStruct[TypeCheckKey]` + `All[..., @query.QueryKey]`.
+pub(all) struct TypeCheckKey {
+  file : String
+  item_idx : Int32
+  strict : Bool
+  tags : Array[String]
+}
+
+///|
+test "FromStruct[T] + All[R, @query.QueryKey] structural memo-key hashing, equality, and StructMemo" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let sources : @cambium.Input[String, String] = @query.input("sources")
+  let _ = sources.set("a.gmbt", "fn alpha beta")
+
+  let k1 : TypeCheckKey = {
+    file: "a.gmbt",
+    item_idx: 1,
+    strict: true,
+    tags: ["pub", "inline"],
+  }
+  let k1_dup : TypeCheckKey = {
+    file: "a.gmbt",
+    item_idx: 1,
+    strict: true,
+    tags: ["pub", "inline"],
+  }
+  let k2 : TypeCheckKey = {
+    file: "a.gmbt",
+    item_idx: 2,
+    strict: false,
+    tags: ["pub"],
+  }
+  assert_true(@row.eq_struct_key(k1, k1_dup))
+  assert_false(@row.eq_struct_key(k1, k2))
+  assert_true(@row.struct_key(k1) == @row.struct_key(k1_dup))
+  assert_true(@row.struct_key(k1) != @row.struct_key(k2))
+
+  let mut runs : Int32 = 0
+  let tc_memo = @row.memo_struct_key[TypeCheckKey, Int32](
+    "typecheck_struct",
+    k => {
+      runs += 1
+      let base = sources.get_or(k.file, "").length()
+      let mult : Int32 = if k.strict { 10 } else { 1 }
+      base * mult + k.item_idx + k.tags.length()
+    },
+  )
+  assert_eq(tc_memo.get(k1), 133)
+  assert_eq(tc_memo.get(k1_dup), 133)
+  assert_eq(runs, 1)
+  assert_eq(tc_memo.get(k2), 16)
+  assert_eq(runs, 2)
+  assert_eq(tc_memo.peek(k1), Some(133))
+  assert_true(tc_memo.explain(k1).initialized)
+  assert_true(tc_memo.evict(k2))
+  assert_eq(tc_memo.length(), 1)
+
+  // NamedTuple row-keyed memo via `All[R, @query.QueryKey]`.
+  let row_memo = @row.memo_row_key[#(
+    file : String,
+    line : Int32,
+    strict : Bool,
+  ), String](
+    "row_keyed",
+    r => {
+      let src = sources.get_or(r.file, "")
+      "\{r.file}:\{r.line}:\{r.strict}:\{src.length()}"
+    },
+  )
+  assert_eq(
+    row_memo.get(#(file = "a.gmbt", line = 7, strict = true)),
+    "a.gmbt:7:true:13",
+  )
+  assert_eq(
+    row_memo.get(#(file = "a.gmbt", line = 7, strict = true)),
+    "a.gmbt:7:true:13",
+  )
+  assert_eq(rt.audit_invariants(), [])
+}
+
+///|
+test "Fn[Args, R] arbitrary-arity multi-input memo queries via call_tupled + untuple" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let scale : @cambium.Input[String, Int32] = @query.input("scale")
+  let _ = scale.set("k", 2)
+
+  let mut calls3 : Int32 = 0
+  let m3 = @row.memo_fn[(String, Int32, Bool), Int32](
+    "score3",
+    (name : String, offset : Int32, boost : Bool) => {
+      calls3 += 1
+      let s = scale.get_or("k", 1)
+      let raw = name.length() * s + offset
+      if boost { raw + 100 } else { raw }
+    },
+  )
+  let score3 : (String, Int32, Bool) -> Int32 raise @cambium.CambiumError = @row.as_fn[(
+    String,
+    Int32,
+    Bool,
+  ), Int32](m3)
+  assert_eq(score3("main", 5, true), 113)
+  assert_eq(score3("main", 5, true), 113)
+  assert_eq(calls3, 1)
+  assert_eq(m3.peek_tupled(("main", 5, true)), Some(113))
+
+  // Updating input invalidates multi-input memo.
+  let _ = scale.set("k", 3)
+  assert_eq(score3("main", 5, true), 117)
+  assert_eq(calls3, 2)
+  assert_true(m3.evict_tupled(("main", 5, true)))
+  assert_eq(m3.length(), 0)
+
+  // 8-argument memo (exceeds MoonBit's built-in 7-tuple Eq/Hash) using All[Args, QueryKey].
+  let m8 = @row.memo_fn[(
+    Int32,
+    Int32,
+    Int32,
+    Int32,
+    Int32,
+    Int32,
+    Int32,
+    Int32,
+  ), Int32]("sum8", (a, b, c, d, e, f, g, h) => a + b + c + d + e + f + g + h)
+  let sum8 = @row.as_fn[(
+    Int32,
+    Int32,
+    Int32,
+    Int32,
+    Int32,
+    Int32,
+    Int32,
+    Int32,
+  ), Int32](m8)
+  assert_eq(sum8(1, 2, 3, 4, 5, 6, 7, 8), 36)
+  assert_eq(sum8(1, 2, 3, 4, 5, 6, 7, 8), 36)
+  assert_eq(m8.length(), 1)
+
+  // 0-ary `()` and 1-ary `(Int32,)` MultiMemo edge coverage.
+  let mut calls0 : Int32 = 0
+  let m0 = @row.memo_fn[(), Int32](
+    "zero_arity",
+    () => {
+      calls0 += 1
+      scale.get_or("k", 1) * 7
+    },
+  )
+  let f0 = @row.as_fn[(), Int32](m0)
+  assert_eq(f0(), 21)
+  assert_eq(f0(), 21)
+  assert_eq(calls0, 1)
+  assert_eq(m0.peek_tupled(()), Some(21))
+  let _ = scale.set("k", 4)
+  assert_eq(f0(), 28)
+  assert_eq(calls0, 2)
+  assert_true(m0.evict_tupled(()))
+  assert_eq(m0.length(), 0)
+
+  let mut calls1 : Int32 = 0
+  let m1 = @row.memo_fn[(Int32,), Int32](
+    "one_arity",
+    (x : Int32) => {
+      calls1 += 1
+      x * scale.get_or("k", 1)
+    },
+  )
+  let f1 = @row.as_fn[(Int32,), Int32](m1)
+  assert_eq(f1(5), 20)
+  assert_eq(f1(5), 20)
+  assert_eq(calls1, 1)
+  assert_eq(f1(6), 24)
+  assert_eq(calls1, 2)
+  assert_eq(m1.peek_tupled((5,)), Some(20))
+  assert_true(m1.evict_tupled((5,)))
+  assert_eq(m1.length(), 1)
+  assert_eq(rt.audit_invariants(), [])
+}
+
+///|
+test "prefix-free QueryKey hashing for String and Bytes prevents tuple and row collisions" {
+  let r1 = @row.row_key(#(a = "ab", b = "c"))
+  let r2 = @row.row_key(#(a = "a", b = "bc"))
+  assert_true(r1 != r2)
+  assert_true(Hash::hash(r1) != Hash::hash(r2))
+
+  let t1 = @row.tuple_key(("ab", ""))
+  let t2 = @row.tuple_key(("", "ab"))
+  assert_true(t1 != t2)
+  assert_true(Hash::hash(t1) != Hash::hash(t2))
+
+  let b1 = @row.tuple_key((b"abcd", b"efgh"))
+  let b2 = @row.tuple_key((b"abcdefgh", b""))
+  assert_true(b1 != b2)
+  assert_true(Hash::hash(b1) != Hash::hash(b2))
+
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let m = @row.memo_row_key[#(a : String, b : String), String](
+    "pair_str",
+    r => "\{r.a}|\{r.b}",
+  )
+  assert_eq(m.get(#(a = "ab", b = "c")), "ab|c")
+  assert_eq(m.get(#(a = "a", b = "bc")), "a|bc")
+  assert_eq(m.length(), 2)
+  assert_eq(rt.audit_invariants(), [])
+}
+
+///|
+struct WordCountQuery {
+  sources : @cambium.Input[String, String]
+}
+
+///|
+impl @query.Query for WordCountQuery {
+  type Key = String
+  type Output = Int32
+  fn query_name(_self) {
+    "word_count"
+  }
+  fn lru_capacity(_self) {
+    8
+  }
+  fn compute_fn(self) {
+    file => {
+      let mut n : Int32 = 0
+      for part in self.sources.get_or(file, "").split(" ") {
+        if !part.to_owned().trim().to_owned().is_empty() {
+          n += 1
+        }
+      }
+      n
+    }
+  }
+}
+
+///|
+struct FlagEnabledQuery {
+  flags : @cambium.Input[String, Bool]
+}
+
+///|
+impl @query.Query for FlagEnabledQuery {
+  type Key = String
+  type Output = Bool
+  fn query_name(_self) {
+    "flag_enabled"
+  }
+  fn lru_capacity(_self) {
+    0
+  }
+  fn compute_fn(self) {
+    flag => self.flags.get_or(flag, false)
+  }
+}
+
+///|
+type CompilerRowDb = @row.QueryDb[#(
+  sources : @cambium.Input[String, String],
+  flags : @cambium.Input[String, Bool],
+), #(
+  words : @cambium.Memo[String, Int32],
+  strict : @cambium.Memo[String, Bool],
+)]
+
+///|
+fn compute_weighted_words(file : String) using (
+  db : CompilerRowDb,
+) -> Int32 raise @cambium.CambiumError {
+  let n = @row.eval[#(
+    sources : @cambium.Input[String, String],
+    flags : @cambium.Input[String, Bool],
+  ), #(
+    words : @cambium.Memo[String, Int32],
+    strict : @cambium.Memo[String, Bool],
+  ), "words"](db, file)
+  let strict = @row.eval[#(
+    sources : @cambium.Input[String, String],
+    flags : @cambium.Input[String, Bool],
+  ), #(
+    words : @cambium.Memo[String, Int32],
+    strict : @cambium.Memo[String, Bool],
+  ), "strict"](db, "strict")
+  if strict { n * 10 } else { n }
+}
+
+///|
+test "AssocTrait @query.Query projected in Match Types (QueryMemoRow/QueryOutputRow) + using (db : CompilerRowDb)" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let inputs = @row.build_inputs_from_struct_ambient[CompilerInputSchema]()
+  let memos = @row.build_query_row[#(
+    words : WordCountQuery,
+    strict : FlagEnabledQuery,
+  )](
+    #(
+      words = WordCountQuery::{ sources: inputs.sources, },
+      strict = FlagEnabledQuery::{ flags: inputs.flags, },
+    ),
+  )
+  let db : CompilerRowDb = @row.QueryDb::new(rt, inputs, memos)
+  let _ = @row.set_input[#(
+    sources : @cambium.Input[String, String],
+    flags : @cambium.Input[String, Bool],
+  ), #(
+    words : @cambium.Memo[String, Int32],
+    strict : @cambium.Memo[String, Bool],
+  ), "sources"](db, "main.gmbt", "pub fn main")
+  let _ = @row.set_input[#(
+    sources : @cambium.Input[String, String],
+    flags : @cambium.Input[String, Bool],
+  ), #(
+    words : @cambium.Memo[String, Int32],
+    strict : @cambium.Memo[String, Bool],
+  ), "flags"](db, "strict", true)
+
+  // Evaluate heterogeneous Query row via Match Type projection `QueryOutputRow[Specs]`.
+  let out = @row.eval_query_row[#(
+    words : WordCountQuery,
+    strict : FlagEnabledQuery,
+  )](memos, #(words = "main.gmbt", strict = "strict"))
+  assert_eq(out.words, 3)
+  assert_eq(out.strict, true)
+
+  // Implicit `using (db : CompilerRowDb)` query threading with zero manual `db` drilling.
+  given _db : CompilerRowDb = db
+  assert_eq(compute_weighted_words("main.gmbt"), 30)
+  assert_eq(rt.audit_invariants(), [])
+}

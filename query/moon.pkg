@@ -1,0 +1,9 @@
+import {
+  "graft-contrib/cambium",
+}
+
+import {
+  "graft-contrib/cambium",
+} for "test"
+
+pkgtype(kind: "library")

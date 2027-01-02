@@ -1,0 +1,230 @@
+///|
+#derive(Debug)
+enum StepOp {
+  Set(Int32, Int32, Int32)
+  BatchTwo(Int32, Int32, Int32, Int32)
+  Sweep
+  CancelRun(Int32)
+}
+
+///|
+#derive(Debug)
+struct DagProgram {
+  ops : Array[StepOp]
+}
+
+///|
+fn next_step_op(
+  roll : Int32,
+  a : Int32,
+  b : Int32,
+  c : Int32,
+  d : Int32,
+) -> StepOp {
+  if roll == 0 {
+    .Sweep
+  } else if roll == 1 {
+    .BatchTwo(a, b, c, d)
+  } else if roll == 2 { .CancelRun(a) } else { .Set(a, b, c % 3) }
+}
+
+///|
+impl @quickcheck.Arbitrary for DagProgram with fn arbitrary(size, rs) {
+  let count = if size <= 0 { 1 } else { rs.next_int().abs() % 24 + 1 }
+  let ops : Array[StepOp] = []
+  for _ in 0..<count {
+    let roll = rs.next_int().abs() % 12
+    let a = rs.next_int().abs() % 6
+    let b = rs.next_int().abs() % 12
+    let c = rs.next_int().abs() % 6
+    let d = rs.next_int().abs() % 12
+    ops.push(next_step_op(roll, a, b, c, d))
+  }
+  { ops, }
+}
+
+///|
+impl @shrink.Shrink for DagProgram with fn shrink(self) {
+  let out : Array[DagProgram] = []
+  let len = self.ops.length()
+  if len > 1 {
+    let half = len / 2
+    let first : Array[StepOp] = []
+    for i in 0..<half {
+      first.push(self.ops[i])
+    }
+    out.push({ ops: first, })
+    let drop_last : Array[StepOp] = []
+    for i in 0..<(len - 1) {
+      drop_last.push(self.ops[i])
+    }
+    out.push({ ops: drop_last, })
+  }
+  out.iter()
+}
+
+///|
+fn pick_dur(roll : Int32) -> @cambium.Durability {
+  match roll {
+    0 => .Low
+    1 => .Medium
+    _ => .High
+  }
+}
+
+///|
+fn make_pbt_fixture() -> #(
+  rt : @cambium.Runtime,
+  tok : @cambium.CancelToken,
+  inputs : @cambium.Input[Int32, Int32],
+  acc : @cambium.Accumulator[String],
+  entities : @cambium.EntityTable[Int32, Int32],
+  oracle : FixedArray[Int32],
+) {
+  let rt = @cambium.Runtime::new()
+  let tok = @cambium.CancelToken::new()
+  rt.set_cancel_token(tok)
+  let inputs : @cambium.Input[Int32, Int32] = rt.new_input(name="in")
+  let acc : @cambium.Accumulator[String] = rt.new_accumulator(name="acc")
+  let entities : @cambium.EntityTable[Int32, Int32] = rt.new_entity_table(
+    name="ent",
+  )
+  let oracle : FixedArray[Int32] = FixedArray::make(6, 0)
+  #(rt~, tok~, inputs~, acc~, entities~, oracle~)
+}
+
+///|
+fn pbt_invariants_clean() using (rt : @cambium.Runtime) -> Bool {
+  rt.audit_invariants().is_empty()
+}
+
+///|
+test "pbt: cambium matches naive from-scratch oracle and keeps audit_invariants clean" {
+  @quickcheck.check(
+    count=120,
+    (prog : DagProgram) => {
+      let #(rt~, tok~, inputs~, acc~, entities~, oracle~) = make_pbt_fixture()
+      given _rt : @cambium.Runtime = rt
+      for i in 0..<6 {
+        let _ = inputs.set(i, 0, durability=pick_dur(i % 3))
+      }
+
+      // Layer 1: modulo 4 (early cutoff) + accumulator + 0-entity transitions.
+      let l1 = rt.new_memo(
+        name="l1",
+        lru_capacity=4,
+        i => {
+          let v = inputs.get_or(i, 0)
+          if v >= 8 {
+            acc.push("high:\{i}")
+          }
+          if v % 3 != 0 {
+            let id = entities.create(i, v % 4)
+            let _ = entities.get(id)
+          }
+          v % 4
+        },
+      )
+      let l2 = rt.new_memo(
+        name="l2",
+        i => {
+          let a = l1.get(i % 6)
+          if a % 2 == 0 {
+            a + l1.get((i + 1) % 6) * 2
+          } else {
+            a + l1.get((i + 2) % 6) * 3
+          }
+        },
+      )
+      let root = rt.new_memo(
+        name="root",
+        _ => {
+          let mut s = 0
+          for i in 0..<6 {
+            s += l2.get(i)
+          }
+          s
+        },
+      )
+
+      fn oracle_l1(i : Int32) -> Int32 {
+        oracle[i] % 4
+      }
+      fn oracle_l2(i : Int32) -> Int32 {
+        let a = oracle_l1(i % 6)
+        if a % 2 == 0 {
+          a + oracle_l1((i + 1) % 6) * 2
+        } else {
+          a + oracle_l1((i + 2) % 6) * 3
+        }
+      }
+      fn oracle_root() -> Int32 {
+        let mut s = 0
+        for i in 0..<6 {
+          s += oracle_l2(i)
+        }
+        s
+      }
+
+      for op in prog.ops {
+        let ok = try {
+          match op {
+            Set(idx, val, dur_roll) => {
+              oracle[idx] = val
+              let _ = inputs.set(idx, val, durability=pick_dur(dur_roll))
+            }
+            BatchTwo(i1, v1, i2, v2) => {
+              oracle[i1] = v1
+              oracle[i2] = v2
+              let _ = rt.batch(
+                () => {
+                  let _ = inputs.set(i1, v1)
+                  let _ = inputs.set(i2, v2)
+                },
+              )
+            }
+            Sweep => {
+              let _ = rt.sweep()
+            }
+            CancelRun(k) => {
+              tok.cancel()
+              let _ = try {
+                let _ = l1.get(k)
+                ()
+              } catch {
+                @cambium.Cancelled => ()
+                e => raise e
+              }
+              tok.reset()
+            }
+          }
+          if !pbt_invariants_clean() {
+            false
+          } else {
+            let got_root = root.get(())
+            if got_root != oracle_root() {
+              false
+            } else {
+              let got_diags = acc.accumulated(root, ())
+              let mut matched = true
+              for i in 0..<6 {
+                let expect_diag = oracle[i] >= 8
+                if got_diags.contains("high:\{i}") != expect_diag {
+                  matched = false
+                  break
+                }
+              }
+              matched && pbt_invariants_clean()
+            }
+          }
+        } catch {
+          _ => false
+        }
+        if !ok {
+          return false
+        }
+      }
+      true
+    },
+  )
+}

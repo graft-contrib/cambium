@@ -1,0 +1,7 @@
+// Public API exposes Graft-only match types, NamedTuple/Tuple/Label/All constraints, #graft.monomorph helpers, and using(Runtime).
+mbt_compat = "off"
+
+uses {
+  "graft-lang/std/tuple",
+  "graft-contrib/cambium/query",
+}

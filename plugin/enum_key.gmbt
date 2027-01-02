@@ -1,0 +1,110 @@
+///|
+fn enum_key_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new("cambium::enum_key")
+}
+
+///|
+fn variant_wildcard_pat(v : @elab.VariantView) -> @elab.Quote {
+  let vid = raw_id(v.name)
+  if v.fields.is_empty() {
+    return { nodes: [Ident(vid)], }
+  }
+  let mut has_labeled = false
+  let mut pos_count = 0
+  for f in v.fields {
+    match f.label {
+      Some(_) => has_labeled = true
+      None => pos_count += 1
+    }
+  }
+  let parts : Array[@elab.Quote] = []
+  for _ in 0..<pos_count {
+    parts.push({ nodes: [Tokens("_")], })
+  }
+  if has_labeled {
+    parts.push({ nodes: [Tokens("..")], })
+  }
+  trim_quote(@graft.quote! { $vid($*(parts, ", ")) })
+}
+
+///|
+/// Attribute elaborator `#@cambium.enum_key` inspecting a closed `enum` via
+/// `DeclView::Enum` and synthesizing canonical query-key introspection helpers:
+/// - `<Name>::key_tag(self) -> Int32` (dense 0-based variant discriminant)
+/// - `<Name>::key_variant_name(self) -> String` (canonical variant name)
+/// - `<Name>::key_digest(self) -> String` (`"<Enum>::<Variant>"` for explain/DOT labels)
+#graft.decl_elab("enum_key")
+pub fn elab_enum_key(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (ev, args, span) = match site {
+    Attr(target=Enum(ev), args~, span~, ..) => (ev, args, span)
+    Attr(span~, ..) =>
+      raise fail_plugin("cambium::enum_key only applies to enums", span~)
+    _ => raise fail_plugin("cambium::enum_key only applies to enums")
+  }
+  let parsed = enum_key_schema().parse(args)
+  let name = ev.name
+  let is_pub = ev.vis.is_pub()
+  let type_params = ev.type_params
+  let variants = ev.variants
+  if !type_params.is_empty() {
+    raise fail_plugin(
+      "cambium::enum_key on '\{name}' does not support generic enums (found \{type_params.length()} type parameter(s))",
+      span~,
+    )
+  }
+  if variants.is_empty() {
+    raise fail_plugin(
+      "cambium::enum_key on '\{name}' requires at least one enum variant",
+      span~,
+    )
+  }
+
+  let name_id = raw_id(name)
+  let vis = vis_q(is_pub)
+  let tag_arms : Array[@elab.Quote] = []
+  let name_arms : Array[@elab.Quote] = []
+  for i, v in variants {
+    let pat = variant_wildcard_pat(v)
+    let idx_lit = @elab.Lit::int(i)
+    let vname_lit = @elab.Lit::str(v.name)
+    tag_arms.push(@graft.quote! { $pat => $idx_lit })
+    name_arms.push(@graft.quote! { $pat => $vname_lit })
+  }
+  let prefix_lit = @elab.Lit::str("\{name}::")
+
+  let sink = ItemSink::new(is_pub)
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::key_tag(self : $name_id) -> Int32 {
+        match self {
+          $*(tag_arms, "\n    ")
+        }
+      }
+    },
+    doc="Returns the canonical 0-based discriminant tag for `\{name}`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::key_variant_name(self : $name_id) -> String {
+        match self {
+          $*(name_arms, "\n    ")
+        }
+      }
+    },
+    doc="Returns the canonical variant name of `\{name}`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::key_digest(self : $name_id) -> String {
+        $prefix_lit + self.key_variant_name()
+      }
+    },
+    doc="Returns a diagnostic digest `\"\{name}::<Variant>\"` for explain and DOT labels.",
+  )
+  parsed.record_ide(ctx, target=Enum(ev))
+  let detail = "enum_key(\{name}, \{variants.length()} variant(s))"
+  @elab.DeclOut::items(sink.finish(), detail~)
+}

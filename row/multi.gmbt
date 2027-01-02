@@ -1,0 +1,170 @@
+///|
+/// Arbitrary-arity incremental memo table parameterized by positional argument
+/// tuple `Args : Tuple` and return type `R`, backed by structural
+/// `All[Args, @query.QueryKey]` hashing and equality (works for 0..N inputs).
+struct MultiMemo[Args, R] {
+  memo : @cambium.Memo[StructKey[Args], R]
+  pack : (Args) -> StructKey[Args]
+}
+
+///|
+#doc(hidden)
+pub fn[Args, R] make_multi_memo(
+  memo : @cambium.Memo[StructKey[Args], R],
+  pack : (Args) -> StructKey[Args],
+) -> MultiMemo[Args, R] {
+  { memo, pack, }
+}
+
+///|
+/// Evaluates the multi-input memo with a packed argument tuple `args`.
+pub fn[Args, R] MultiMemo::get_tupled(
+  self : MultiMemo[Args, R],
+  args : Args,
+) -> R raise @cambium.CambiumError {
+  self.memo.get((self.pack)(args))
+}
+
+///|
+/// Peeks at the cached value for `args` without recomputing.
+pub fn[Args, R] MultiMemo::peek_tupled(
+  self : MultiMemo[Args, R],
+  args : Args,
+) -> R? {
+  self.memo.peek((self.pack)(args))
+}
+
+///|
+/// Explains why `args` is fresh or stale.
+pub fn[Args, R] MultiMemo::explain_tupled(
+  self : MultiMemo[Args, R],
+  args : Args,
+) -> @cambium.ExplainReport {
+  self.memo.explain((self.pack)(args))
+}
+
+///|
+/// Evicts `args` from the cache.
+pub fn[Args, R] MultiMemo::evict_tupled(
+  self : MultiMemo[Args, R],
+  args : Args,
+) -> Bool raise @cambium.CambiumError {
+  self.memo.evict((self.pack)(args))
+}
+
+///|
+/// Returns the number of cached entries in this multi-input memo.
+pub fn[Args, R] MultiMemo::length(self : MultiMemo[Args, R]) -> Int32 {
+  self.memo.length()
+}
+
+///|
+/// Creates a typed multi-input incremental memo from any native multi-argument
+/// function `Fn[Args, R] raise @cambium.CambiumError` using ambient
+/// `using (rt : @cambium.Runtime)`, `@tuple.call_tupled`, and structural
+/// `All[Args, @query.QueryKey]` key hashing/equality.
+#graft.monomorph
+pub fn[Args : Tuple, R : Eq] memo_fn(
+  name : String,
+  compute : Fn[Args, R] raise @cambium.CambiumError,
+) using (
+  rt : @cambium.Runtime,
+) -> MultiMemo[Args, R] where All[Args, @query.QueryKey] {
+  let eq_f = (a : Args, b : Args) => eq_tuple_key[Args](a, b)
+  let hash_f = (x : Args, h : Hasher) => hash_tuple_key[Args](x, h)
+  let pack = (args : Args) => make_struct_key(args, eq_f, hash_f)
+  let m = rt.new_memo(
+    name~,
+    (sk : StructKey[Args]) => { @tuple.call_tupled(compute, sk.value()) },
+  )
+  let out : MultiMemo[Args, R] = make_multi_memo(m, pack)
+  out
+}
+
+///|
+/// Exposes a `MultiMemo[Args, R]` as a native multi-argument MoonBit function
+/// `Fn[Args, R] raise @cambium.CambiumError` via `@tuple.untuple`.
+#graft.monomorph
+pub fn[Args : Tuple, R] as_fn(
+  m : MultiMemo[Args, R],
+) -> Fn[Args, R] raise @cambium.CambiumError {
+  @tuple.untuple(
+    fn(args : Args) -> R raise @cambium.CambiumError { m.get_tupled(args) },
+  )
+}
+
+///|
+/// Projects a `NamedTuple` row of `@query.Query` specifications into a
+/// matching `NamedTuple` row of `@cambium.Memo[Q::Key, Q::Output]` tables.
+pub type QueryMemoRow[Specs : NamedTuple] = match Specs {
+  #() => #()
+  #(K : Q, ..Rest) => #(
+    K : @cambium.Memo[Q::Key, Q::Output],
+    ..QueryMemoRow[Rest]
+  )
+}
+
+///|
+/// Projects a `NamedTuple` row of `@query.Query` specifications into the
+/// matching `NamedTuple` row of `Q::Key` input keys.
+pub type QueryKeyRow[Specs : NamedTuple] = match Specs {
+  #() => #()
+  #(K : Q, ..Rest) => #(K : Q::Key, ..QueryKeyRow[Rest])
+}
+
+///|
+/// Projects a `NamedTuple` row of `@query.Query` specifications into the
+/// matching `NamedTuple` row of `Q::Output` result values.
+pub type QueryOutputRow[Specs : NamedTuple] = match Specs {
+  #() => #()
+  #(K : Q, ..Rest) => #(K : Q::Output, ..QueryOutputRow[Rest])
+}
+
+///|
+/// Evaluates a heterogeneous `NamedTuple` row of memoized `@query.Query`
+/// tables against their strongly typed `QueryKeyRow[Specs]`, returning the
+/// projected `QueryOutputRow[Specs]` with zero boxing or dynamic dispatch.
+#graft.monomorph
+pub fn[Specs : NamedTuple] eval_query_row(
+  memos : QueryMemoRow[Specs],
+  keys : QueryKeyRow[Specs],
+) -> QueryOutputRow[Specs] raise @cambium.CambiumError {
+  #inline match Specs {
+    #() => {
+      let _ = memos
+      let _ = keys
+      #()
+    }
+    #(K : Q, ..Rest) => {
+      let (m, rest_m) = @tuple.split_head(memos)
+      let (k, rest_k) = @tuple.split_head(keys)
+      let out : Q::Output = m.get(k)
+      @tuple.cons_named[K](out, eval_query_row[Rest](rest_m, rest_k))
+    }
+  }
+}
+
+///|
+/// Materializes a `QueryMemoRow[Specs]` from a heterogeneous `NamedTuple` of
+/// `@query.Query` specifications using ambient `using (rt : @cambium.Runtime)`,
+/// projecting `Q::Key` and `Q::Output` at compile time.
+#graft.monomorph
+pub fn[Specs : NamedTuple] build_query_row(specs : Specs) using (
+  rt : @cambium.Runtime,
+) -> QueryMemoRow[Specs] where All[Specs, @query.Query] {
+  #inline match Specs {
+    #() => {
+      let _ = specs
+      #()
+    }
+    #(K : Q, ..Rest) => {
+      let (spec, rest) = @tuple.split_head(specs)
+      let memo : @cambium.Memo[Q::Key, Q::Output] = rt.new_memo(
+        name=spec.query_name(),
+        lru_capacity=spec.lru_capacity(),
+        spec.compute_fn(),
+      )
+      @tuple.cons_named[K](memo, build_query_row[Rest](rest))
+    }
+  }
+}

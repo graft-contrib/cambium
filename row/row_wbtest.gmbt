@@ -1,0 +1,138 @@
+///|
+pub(all) struct WbCompilerSchema {
+  sources : (String, String)
+  flags : (String, Bool)
+}
+
+///|
+test "QueryDb summary, clear_all_inputs, clear_all_queries, and total_input_slots via All[Inputs, InputTable]" {
+  let rt = @cambium.Runtime::new()
+  assert_eq(schema_field_names[WbCompilerSchema](), ["sources", "flags"])
+
+  let inputs = build_inputs_from_struct[WbCompilerSchema](rt)
+  let lex = rt.new_memo(
+    name="lex",
+    file => {
+      let s = inputs.sources.get_or(file, "")
+      let out : Array[String] = []
+      for p in s.split(" ") {
+        let t = p.to_owned().trim().to_owned()
+        if !t.is_empty() {
+          out.push(t)
+        }
+      }
+      out
+    },
+  )
+  let score = rt.new_memo(
+    name="score",
+    file => {
+      let n = lex.get(file).length()
+      if inputs.flags.get_or("strict", false) { n * 10 } else { n }
+    },
+  )
+  let db = QueryDb::new(rt, inputs, #(lex = lex, score = score))
+
+  assert_true(
+    set_input[#(
+      sources : @cambium.Input[String, String],
+      flags : @cambium.Input[String, Bool],
+    ), #(
+      lex : @cambium.Memo[String, Array[String]],
+      score : @cambium.Memo[String, Int32],
+    ), "sources"](db, "a.mbt", "let x = 1"),
+  )
+  assert_true(
+    set_input_durability[#(
+      sources : @cambium.Input[String, String],
+      flags : @cambium.Input[String, Bool],
+    ), #(
+      lex : @cambium.Memo[String, Array[String]],
+      score : @cambium.Memo[String, Int32],
+    ), "flags"](db, "strict", true, .High),
+  )
+  assert_eq(
+    eval[#(
+      sources : @cambium.Input[String, String],
+      flags : @cambium.Input[String, Bool],
+    ), #(
+      lex : @cambium.Memo[String, Array[String]],
+      score : @cambium.Memo[String, Int32],
+    ), "score"](db, "a.mbt"),
+    40,
+  )
+
+  let summary = db_summary[#(
+    sources : @cambium.Input[String, String],
+    flags : @cambium.Input[String, Bool],
+  ), #(
+    lex : @cambium.Memo[String, Array[String]],
+    score : @cambium.Memo[String, Int32],
+  )](db)
+  assert_eq(summary.input_tables, 2)
+  assert_eq(summary.query_tables, 2)
+  assert_eq(summary.live_inputs, 2)
+  assert_eq(summary.cached_memos, 2)
+  assert_true(summary.recomputations >= 2)
+
+  let narrow = pick_inputs[#(
+    sources : @cambium.Input[String, String],
+    flags : @cambium.Input[String, Bool],
+  ), #(
+    lex : @cambium.Memo[String, Array[String]],
+    score : @cambium.Memo[String, Int32],
+  ), ("sources",)](db)
+  let narrow_q = pick_queries[#(sources : @cambium.Input[String, String]), #(
+    lex : @cambium.Memo[String, Array[String]],
+    score : @cambium.Memo[String, Int32],
+  ), ("score",)](narrow)
+  assert_eq(
+    db_summary[#(sources : @cambium.Input[String, String]), #(
+      score : @cambium.Memo[String, Int32],
+    )](narrow_q).input_tables,
+    1,
+  )
+
+  clear_all_queries[#(
+    sources : @cambium.Input[String, String],
+    flags : @cambium.Input[String, Bool],
+  ), #(
+    lex : @cambium.Memo[String, Array[String]],
+    score : @cambium.Memo[String, Int32],
+  )](db)
+  assert_eq(
+    db_summary[#(
+      sources : @cambium.Input[String, String],
+      flags : @cambium.Input[String, Bool],
+    ), #(
+      lex : @cambium.Memo[String, Array[String]],
+      score : @cambium.Memo[String, Int32],
+    )](db).cached_memos,
+    0,
+  )
+  assert_eq(
+    total_input_slots[#(
+      sources : @cambium.Input[String, String],
+      flags : @cambium.Input[String, Bool],
+    )](inputs),
+    2,
+  )
+  clear_all_inputs[#(
+    sources : @cambium.Input[String, String],
+    flags : @cambium.Input[String, Bool],
+  ), #(
+    lex : @cambium.Memo[String, Array[String]],
+    score : @cambium.Memo[String, Int32],
+  )](db)
+  assert_eq(
+    db_summary[#(
+      sources : @cambium.Input[String, String],
+      flags : @cambium.Input[String, Bool],
+    ), #(
+      lex : @cambium.Memo[String, Array[String]],
+      score : @cambium.Memo[String, Int32],
+    )](db).live_inputs,
+    0,
+  )
+  assert_eq(rt.audit_invariants(), [])
+}

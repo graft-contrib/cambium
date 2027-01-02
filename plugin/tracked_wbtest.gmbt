@@ -1,0 +1,686 @@
+///|
+fn decl_out_debug(out : @elab.DeclOut) -> String {
+  match out {
+    Items(items~, ..) | Replace(items) => items.render_debug()
+  }
+}
+
+///|
+fn mk_struct_view(
+  item_name : String,
+  fields : Array[(String, @elab.Ty)],
+  is_pub~ : Bool = true,
+  type_params~ : Array[String] = [],
+  pkg~ : String = "demo/ssg",
+) -> @elab.StructView {
+  let fvs : Array[@elab.FieldView] = []
+  for pair in fields {
+    fvs.push(
+      {
+        name: pair.0,
+        ty: pair.1,
+        mutable: false,
+        vis: Default,
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+    )
+  }
+  {
+    name: item_name,
+    pkg,
+    vis: if is_pub { PubAll } else { Private },
+    type_params,
+    fields: fvs,
+    attrs: [],
+    doc: "",
+    span: @elab.Span::empty(),
+  }
+}
+
+///|
+fn mk_struct_site(
+  name : String,
+  item_name : String,
+  fields : Array[(String, @elab.Ty)],
+  raw_body~ : String = "",
+  is_pub~ : Bool = true,
+  type_params~ : Array[String] = [],
+  pkg~ : String = "demo/ssg",
+) -> @elab.DeclSite {
+  let sv = mk_struct_view(item_name, fields, is_pub~, type_params~, pkg~)
+  @elab.DeclSite::Attr(
+    macro_alias="cambium",
+    name~,
+    target=Struct(sv),
+    args=@elab.Syntax::from_raw(raw_body, kind=AttrArgs),
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+fn mk_fn_sig(
+  fn_name : String,
+  params : Array[@elab.FnParamView],
+  ret_ty : @elab.Ty,
+  is_pub~ : Bool = true,
+  owner? : String,
+  type_params~ : Array[String] = [],
+  err~ : @elab.ErrView = @elab.ErrView::RaiseTy(
+    @elab.Ty::Named(
+      { pkg: "graft-contrib/cambium", name: "CambiumError", },
+      [],
+    ),
+  ),
+  pkg~ : String = "demo/ssg",
+) -> @elab.FnSigView {
+  {
+    name: fn_name,
+    owner,
+    pkg,
+    vis: if is_pub { Pub } else { Default },
+    type_params,
+    params,
+    ret_ty,
+    err,
+    is_async: false,
+    is_nocancel: false,
+    attrs: [],
+    doc: "",
+    span: @elab.Span::empty(),
+  }
+}
+
+///|
+fn mk_param(
+  name : String,
+  ty : @elab.Ty,
+  style~ : @elab.FnParamStyle = Positional,
+  is_using~ : Bool = false,
+) -> @elab.FnParamView {
+  { name, ty, style, is_using, span: @elab.Span::empty(), }
+}
+
+///|
+fn rt_ty() -> @elab.Ty {
+  @elab.Ty::Named({ pkg: "graft-contrib/cambium", name: "Runtime", }, [])
+}
+
+///|
+fn expect_decl_err(f : () -> @elab.DeclOut raise @elab.ElabFail) -> String {
+  try {
+    let _ = f()
+    ""
+  } catch {
+    @elab.ElabFail::Failed(d) => d.message
+    _ => "other"
+  }
+}
+
+///|
+test "input macro synthesizes per-field Input tables, durability overrides, and handle lifecycle" {
+  let ctx = @elab.DeclCtx::mock(pkg_name="demo/ssg")
+  let out = elab_input(
+    ctx,
+    mk_struct_site(
+      "input",
+      "PageSource",
+      [("path", Prim(String)), ("body", Prim(String))],
+      raw_body="durability=\"low\", high=\"path\"",
+    ),
+  )
+  let code = decl_out_debug(out)
+  assert_true(code.contains("pub struct PageSourceId"))
+  assert_true(code.contains("Durability::High"))
+  assert_true(code.contains("Durability::Low"))
+  assert_true(code.contains("pub fn PageSource::new("))
+  assert_true(code.contains("pub fn PageSource::create("))
+  assert_true(code.contains("pub fn PageSourceId::path("))
+  assert_true(code.contains("pub fn PageSourceId::set_body("))
+  assert_true(code.contains("pub fn PageSourceId::snapshot("))
+  assert_true(code.contains("pub fn PageSource::ids("))
+  assert_true(code.contains("get_or_init_slot(\"demo/ssg::PageSource#input\""))
+
+  let bad_field = expect_decl_err(
+    () => {
+      elab_input(
+        ctx,
+        mk_struct_site(
+          "input",
+          "PageSource",
+          [("path", Prim(String))],
+          raw_body="high=\"missing\"",
+        ),
+      )
+    },
+  )
+  assert_true(bad_field.contains("unknown field 'missing'"))
+
+  let bad_generic = expect_decl_err(
+    () => {
+      elab_input(
+        ctx,
+        mk_struct_site(
+          "input",
+          "GenInput",
+          [("x", Skolem(id=0, name="T", level=0))],
+          type_params=["T"],
+        ),
+      )
+    },
+  )
+  assert_true(!bad_generic.is_empty())
+
+  let bad_empty = expect_decl_err(
+    () => { elab_input(ctx, mk_struct_site("input", "EmptyInput", [])) },
+  )
+  assert_true(!bad_empty.is_empty())
+
+  let bad_collide = expect_decl_err(
+    () => {
+      elab_input(ctx, mk_struct_site("input", "BadName", [("raw", Prim(Int))]))
+    },
+  )
+  assert_true(bad_collide.contains("collides"))
+
+  let keyed = elab_input(
+    ctx,
+    mk_struct_site(
+      "input",
+      "SiteFiles",
+      [
+        ("path", Prim(String)),
+        ("source", Prim(String)),
+        ("schema", Prim(String)),
+      ],
+      raw_body="key=\"path\", high=\"schema\"",
+    ),
+  )
+  let keyed_code = decl_out_debug(keyed)
+  assert_true(keyed_code.contains("f_source :"))
+  assert_true(keyed_code.contains("[String, String]"))
+  assert_true(keyed_code.contains("Durability::High"))
+  assert_true(keyed_code.contains("pub fn SiteFiles::source("))
+  assert_true(keyed_code.contains("pub fn SiteFiles::source_or("))
+  assert_true(keyed_code.contains("pub fn SiteFiles::set_schema("))
+  assert_true(keyed_code.contains("pub fn SiteFiles::remove_source("))
+  assert_true(keyed_code.contains("pub fn SiteFiles::source_keys("))
+
+  let bad_key = expect_decl_err(
+    () => {
+      elab_input(
+        ctx,
+        mk_struct_site(
+          "input",
+          "SiteFiles",
+          [("path", Prim(String)), ("source", Prim(String))],
+          raw_body="key=\"missing\"",
+        ),
+      )
+    },
+  )
+  assert_true(bad_key.contains("unknown field 'missing'"))
+
+  let bad_key_handle = expect_decl_err(
+    () => {
+      elab_input(
+        ctx,
+        mk_struct_site(
+          "input",
+          "SiteFiles",
+          [("path", Prim(String)), ("source", Prim(String))],
+          raw_body="key=\"path\", handle=\"FooId\"",
+        ),
+      )
+    },
+  )
+  assert_true(!bad_key_handle.is_empty())
+}
+
+///|
+test "interned macro synthesizes Interner slot, constructors, and field accessors" {
+  let ctx = @elab.DeclCtx::mock(pkg_name="demo/ssg")
+  let out = elab_interned(
+    ctx,
+    mk_struct_site(
+      "interned",
+      "Sym",
+      [("pkg", Prim(String)), ("name", Prim(String))],
+      raw_body="handle=\"SymRef\"",
+    ),
+  )
+  let code = decl_out_debug(out)
+  assert_true(code.contains("pub struct SymRef"))
+  assert_true(code.contains("pub fn Sym::intern("))
+  assert_true(code.contains("pub fn Sym::new("))
+  assert_true(code.contains("pub fn Sym::count("))
+  assert_true(code.contains("pub fn SymRef::data("))
+  assert_true(code.contains("pub fn SymRef::pkg("))
+  assert_true(code.contains("pub fn SymRef::name("))
+
+  let bad_collide = expect_decl_err(
+    () => {
+      elab_interned(
+        ctx,
+        mk_struct_site("interned", "BadSym", [("data", Prim(String))]),
+      )
+    },
+  )
+  assert_true(bad_collide.contains("collides"))
+}
+
+///|
+test "tracked macro on struct synthesizes per-field EntityTables for id, composite-id, and disambiguator modes" {
+  let ctx = @elab.DeclCtx::mock(pkg_name="demo/ssg")
+
+  let r1 = elab_tracked(
+    ctx,
+    mk_struct_site(
+      "tracked",
+      "ParsedPage",
+      [("path", Prim(String)), ("title", Prim(String)), ("body", Prim(String))],
+      raw_body="id=\"path\", high=\"path\"",
+    ),
+  )
+  let c1 = decl_out_debug(r1)
+  assert_true(c1.contains("pub struct ParsedPageId"))
+  assert_true(c1.contains("EntityTable[String, String]"))
+  assert_true(c1.contains("let __cambium_key : String = path"))
+  assert_true(c1.contains("pub fn ParsedPageId::title("))
+  assert_true(c1.contains("pub fn ParsedPageId::try_body("))
+
+  let r2 = elab_tracked(
+    ctx,
+    mk_struct_site(
+      "tracked",
+      "Section",
+      [("file", Prim(String)), ("idx", Prim(Int)), ("html", Prim(String))],
+      raw_body="id=\"file, idx\"",
+    ),
+  )
+  let c2 = decl_out_debug(r2)
+  assert_true(c2.contains("EntityTable[(String, Int), String]"))
+  assert_true(c2.contains("let __cambium_key : (String, Int) = (file, idx)"))
+
+  let r3 = elab_tracked(
+    ctx,
+    mk_struct_site("tracked", "AnonChunk", [("text", Prim(String))]),
+  )
+  let c3 = decl_out_debug(r3)
+  assert_true(c3.contains("EntityTable[Int, String]"))
+  assert_true(
+    c3.contains(
+      "__cambium_rt.next_disambiguator(\"demo/ssg::AnonChunk#disambig\")",
+    ),
+  )
+
+  let bad_id = expect_decl_err(
+    () => {
+      elab_tracked(
+        ctx,
+        mk_struct_site(
+          "tracked",
+          "ParsedPage",
+          [("path", Prim(String))],
+          raw_body="id=\"nope\"",
+        ),
+      )
+    },
+  )
+  assert_true(bad_id.contains("unknown field 'nope'"))
+
+  let dup_id = expect_decl_err(
+    () => {
+      elab_tracked(
+        ctx,
+        mk_struct_site(
+          "tracked",
+          "ParsedPage",
+          [("path", Prim(String))],
+          raw_body="id=\"path, path\"",
+        ),
+      )
+    },
+  )
+  assert_true(dup_id.contains("duplicate id field"))
+}
+
+///|
+test "tracked decl_elab + body_elab on fn handles 0-arg, multi-arg, custom using name, options, and rejects invalid signatures" {
+  let dctx = @elab.DeclCtx::mock(pkg_name="demo/ssg")
+  let tctx = @elab.TermCtx::mock(pkg_name="demo/ssg")
+  let page_id_ty : @elab.Ty = Named({ pkg: "", name: "PageId", }, [])
+
+  let multi_sig = mk_fn_sig(
+    "render",
+    [
+      mk_param("page", page_id_ty),
+      mk_param("scale", Prim(Int)),
+      mk_param("engine", rt_ty(), is_using=true),
+    ],
+    Prim(String),
+  )
+  let r_multi = elab_tracked(
+    dctx,
+    @elab.DeclSite::Attr(
+      macro_alias="cambium",
+      name="tracked",
+      target=Fn(multi_sig),
+      args=@elab.Syntax::from_raw("lru=16", kind=AttrArgs),
+      span=@elab.Span::empty(),
+    ),
+  )
+  let multi_code = decl_out_debug(r_multi)
+  assert_true(!multi_code.contains("__cambium_body_render"))
+  assert_true(multi_code.contains("Memo[(PageId, Int), String]"))
+  assert_true(multi_code.contains("lru_capacity=16"))
+  assert_true(
+    multi_code.contains(
+      "__cambium_rt.with_raw_compute(\"demo/ssg::render#memo\", () => render(__cambium_k.0, __cambium_k.1))",
+    ),
+  )
+  assert_true(multi_code.contains("pub fn peek_render("))
+  assert_true(multi_code.contains("pub fn explain_render("))
+  assert_true(multi_code.contains("pub fn evict_render("))
+  assert_true(multi_code.contains("pub fn render_memo("))
+
+  let b_multi = body_tracked(
+    tctx,
+    {
+      macro_alias: "cambium",
+      name: "tracked",
+      fn_sig: multi_sig,
+      args: @elab.Syntax::from_raw("lru=16", kind=AttrArgs),
+      body: @elab.Syntax::from_raw("{ \"\" }", kind=Block),
+      span: @elab.Span::empty(),
+    },
+  )
+  match b_multi {
+    Replace(q) => {
+      let body_str = q.render_debug()
+      assert_true(
+        body_str.contains("engine.take_raw_compute(\"demo/ssg::render#memo\")"),
+      )
+      assert_true(
+        body_str.contains(
+          "__cambium_memo_slot_render(engine).get((page, scale))",
+        ),
+      )
+    }
+    Unchanged | ReplaceWithHelpers(..) => fail("expected BodyOut::Replace")
+  }
+
+  let zero_sig = mk_fn_sig(
+    "site_summary",
+    [mk_param("rt", rt_ty(), is_using=true)],
+    Prim(Int),
+    is_pub=false,
+  )
+  let r_zero = elab_tracked(
+    dctx,
+    @elab.DeclSite::Attr(
+      macro_alias="cambium",
+      name="tracked",
+      target=Fn(zero_sig),
+      args=@elab.Syntax::empty(),
+      span=@elab.Span::empty(),
+    ),
+  )
+  let zero_code = decl_out_debug(r_zero)
+  assert_true(zero_code.contains("Memo[Unit, Int]"))
+  assert_true(zero_code.contains("fn peek_site_summary()"))
+  let b_zero = body_tracked(
+    tctx,
+    {
+      macro_alias: "cambium",
+      name: "tracked",
+      fn_sig: zero_sig,
+      args: @elab.Syntax::empty(),
+      body: @elab.Syntax::from_raw("{ 0 }", kind=Block),
+      span: @elab.Span::empty(),
+    },
+  )
+  match b_zero {
+    Replace(q) =>
+      assert_true(
+        q.render_debug().contains(
+          "__cambium_memo_slot_site_summary(rt).get(())",
+        ),
+      )
+    Unchanged | ReplaceWithHelpers(..) => fail("expected BodyOut::Replace")
+  }
+
+  let bad_no_using = expect_decl_err(
+    () => {
+      elab_tracked(
+        dctx,
+        @elab.DeclSite::Attr(
+          macro_alias="cambium",
+          name="tracked",
+          target=Fn(
+            mk_fn_sig("plain_name", [mk_param("x", Prim(Int))], Prim(Int)),
+          ),
+          args=@elab.Syntax::empty(),
+          span=@elab.Span::empty(),
+        ),
+      )
+    },
+  )
+  assert_true(bad_no_using.contains("using"))
+
+  let bad_no_raise = expect_decl_err(
+    () => {
+      elab_tracked(
+        dctx,
+        @elab.DeclSite::Attr(
+          macro_alias="cambium",
+          name="tracked",
+          target=Fn(
+            mk_fn_sig(
+              "plain_name",
+              [
+                mk_param("x", Prim(Int)),
+                mk_param("rt", rt_ty(), is_using=true),
+              ],
+              Prim(Int),
+              err=NoRaise,
+            ),
+          ),
+          args=@elab.Syntax::empty(),
+          span=@elab.Span::empty(),
+        ),
+      )
+    },
+  )
+  assert_true(bad_no_raise.contains("raise"))
+
+  let bad_gen = expect_decl_err(
+    () => {
+      elab_tracked(
+        dctx,
+        @elab.DeclSite::Attr(
+          macro_alias="cambium",
+          name="tracked",
+          target=Fn(
+            mk_fn_sig(
+              "id_fn",
+              [
+                mk_param("x", Skolem(id=0, name="T", level=0)),
+                mk_param("rt", rt_ty(), is_using=true),
+              ],
+              Skolem(id=0, name="T", level=0),
+              type_params=["T"],
+            ),
+          ),
+          args=@elab.Syntax::empty(),
+          span=@elab.Span::empty(),
+        ),
+      )
+    },
+  )
+  assert_true(!bad_gen.is_empty())
+
+  let bad_method = expect_decl_err(
+    () => {
+      elab_tracked(
+        dctx,
+        @elab.DeclSite::Attr(
+          macro_alias="cambium",
+          name="tracked",
+          target=Fn(
+            mk_fn_sig(
+              "x",
+              [
+                mk_param("self", Named({ pkg: "", name: "Foo", }, [])),
+                mk_param("rt", rt_ty(), is_using=true),
+              ],
+              Prim(Int),
+              owner="Foo",
+            ),
+          ),
+          args=@elab.Syntax::empty(),
+          span=@elab.Span::empty(),
+        ),
+      )
+    },
+  )
+  assert_true(!bad_method.is_empty())
+
+  let bad_labeled = expect_decl_err(
+    () => {
+      elab_tracked(
+        dctx,
+        @elab.DeclSite::Attr(
+          macro_alias="cambium",
+          name="tracked",
+          target=Fn(
+            mk_fn_sig(
+              "x",
+              [
+                mk_param("x", Prim(Int), style=Labelled),
+                mk_param("rt", rt_ty(), is_using=true),
+              ],
+              Prim(Int),
+            ),
+          ),
+          args=@elab.Syntax::empty(),
+          span=@elab.Span::empty(),
+        ),
+      )
+    },
+  )
+  assert_true(!bad_labeled.is_empty())
+
+  let bad_conflict = expect_decl_err(
+    () => {
+      elab_tracked(
+        dctx,
+        @elab.DeclSite::Attr(
+          macro_alias="cambium",
+          name="tracked",
+          target=Fn(
+            mk_fn_sig(
+              "x",
+              [
+                mk_param("x", Prim(Int)),
+                mk_param("rt", rt_ty(), is_using=true),
+              ],
+              Prim(Int),
+            ),
+          ),
+          args=@elab.Syntax::from_raw(
+            "fixpoint=\"seed\", no_cutoff=true",
+            kind=AttrArgs,
+          ),
+          span=@elab.Span::empty(),
+        ),
+      )
+    },
+  )
+  assert_true(!bad_conflict.is_empty())
+}
+
+///|
+test "accumulator macro supports struct and enum and IDE handlers return completions" {
+  let ctx = @elab.DeclCtx::mock(pkg_name="demo/ssg")
+
+  let r_struct = elab_accumulator(
+    ctx,
+    mk_struct_site(
+      "accumulator",
+      "SiteWarning",
+      [("msg", Prim(String))],
+      raw_body="name=\"warnings\"",
+    ),
+  )
+  let c_struct = decl_out_debug(r_struct)
+  assert_true(c_struct.contains("new_accumulator(name=\"warnings\")"))
+  assert_true(c_struct.contains("pub fn SiteWarning::push("))
+  assert_true(
+    c_struct.contains("pub fn[K : Eq + Hash, V] SiteWarning::accumulated("),
+  )
+  assert_true(c_struct.contains("pub fn SiteWarning::accumulator("))
+
+  let r_enum = elab_accumulator(
+    ctx,
+    @elab.DeclSite::Attr(
+      macro_alias="cambium",
+      name="accumulator",
+      target=Enum(
+        {
+          name: "DiagKind",
+          pkg: "demo/ssg",
+          vis: PubAll,
+          is_error: false,
+          type_params: [],
+          variants: [
+            {
+              name: "Warn",
+              fields: [],
+              tag: None,
+              attrs: [],
+              doc: "",
+              span: @elab.Span::empty(),
+            },
+          ],
+          attrs: [],
+          doc: "",
+          span: @elab.Span::empty(),
+        },
+      ),
+      args=@elab.Syntax::empty(),
+      span=@elab.Span::empty(),
+    ),
+  )
+  assert_true(decl_out_debug(r_enum).contains("pub fn DiagKind::push("))
+
+  let ictx = @elab.IdeCtx::mock(pkg_name="demo/ssg")
+  let mk_ide = (name : String, raw : String) => @elab.IdeSite::{
+    query: Complete(trigger_char=""),
+    site_kind: "attr",
+    macro_alias: "cambium",
+    name,
+    delim: "paren",
+    parts: [],
+    splices: [],
+    args: [],
+    raw_body: raw,
+    target_decl: None,
+    cursor_part_idx: 0,
+    cursor_offset: raw.length(),
+    expected_ty: None,
+    locals: [],
+    span: @elab.Span::empty(),
+  }
+  assert_true(ide_input(ictx, mk_ide("input", "h")).completions.length() > 0)
+  assert_true(
+    ide_tracked(ictx, mk_ide("tracked", "f")).completions.length() > 0,
+  )
+  assert_true(
+    ide_interned(ictx, mk_ide("interned", "h")).completions.length() > 0,
+  )
+  assert_true(
+    ide_accumulator(ictx, mk_ide("accumulator", "n")).completions.length() > 0,
+  )
+}

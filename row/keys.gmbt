@@ -1,0 +1,297 @@
+///|
+/// Structural equality over any `NamedTuple` row whose fields satisfy
+/// `@query.QueryKey` (discharged statically via `All[R, @query.QueryKey]`).
+#graft.monomorph
+pub fn[R : NamedTuple] eq_row_key(
+  a : R,
+  b : R,
+) -> Bool where All[R, @query.QueryKey] {
+  #inline match R {
+    #() => {
+      let _ = a
+      let _ = b
+      true
+    }
+    #(K : V, ..Rest) => {
+      let (va, ra) = @tuple.split_head(a)
+      let (vb, rb) = @tuple.split_head(b)
+      @query.QueryKey::key_eq(va, vb) && eq_row_key[Rest](ra, rb)
+    }
+  }
+}
+
+///|
+/// Structural hashing over any `NamedTuple` row whose fields satisfy
+/// `@query.QueryKey` (discharged statically via `All[R, @query.QueryKey]`).
+#graft.monomorph
+pub fn[R : NamedTuple] hash_row_key(
+  r : R,
+  hasher : Hasher,
+) -> Unit where All[R, @query.QueryKey] {
+  #inline match R {
+    #() => {
+      let _ = r
+      let _ = hasher
+      ()
+    }
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(r)
+      @query.QueryKey::key_hash(v, hasher)
+      hash_row_key[Rest](rest, hasher)
+    }
+  }
+}
+
+///|
+/// Structural equality over any positional `Tuple` of arbitrary arity whose
+/// elements satisfy `@query.QueryKey` (discharged via `All[T, @query.QueryKey]`).
+#graft.monomorph
+pub fn[T : Tuple] eq_tuple_key(
+  a : T,
+  b : T,
+) -> Bool where All[T, @query.QueryKey] {
+  #inline match T {
+    () => {
+      let _ = a
+      let _ = b
+      true
+    }
+    (H, ..Tail) => {
+      let (ha, ta) = @tuple.split_head(a)
+      let (hb, tb) = @tuple.split_head(b)
+      @query.QueryKey::key_eq(ha, hb) && eq_tuple_key[Tail](ta, tb)
+    }
+  }
+}
+
+///|
+/// Structural hashing over any positional `Tuple` of arbitrary arity whose
+/// elements satisfy `@query.QueryKey` (discharged via `All[T, @query.QueryKey]`).
+#graft.monomorph
+pub fn[T : Tuple] hash_tuple_key(
+  t : T,
+  hasher : Hasher,
+) -> Unit where All[T, @query.QueryKey] {
+  #inline match T {
+    () => {
+      let _ = t
+      let _ = hasher
+      ()
+    }
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(t)
+      @query.QueryKey::key_hash(h, hasher)
+      hash_tuple_key[Tail](tail, hasher)
+    }
+  }
+}
+
+///|
+/// Orphan-free structural memo-key equality over any accessible `pub(all) struct`
+/// `T` (even without `#derive(Eq, Hash)`) via `FromStruct[T]` and
+/// `All[FromStruct[T], @query.QueryKey]`.
+#graft.monomorph
+pub fn[T] eq_struct_key(
+  a : T,
+  b : T,
+) -> Bool where All[FromStruct[T], @query.QueryKey] {
+  #inline match FromStruct[T] {
+    R : NamedTuple =>
+      eq_row_key[R](@tuple.from_struct(a), @tuple.from_struct(b))
+    P : Tuple => eq_tuple_key[P](@tuple.from_struct(a), @tuple.from_struct(b))
+    _ =>
+      @graft.compile_error!(
+        "cambium/row::eq_struct_key requires an accessible struct",
+      )
+  }
+}
+
+///|
+/// Orphan-free structural memo-key hashing over any accessible `pub(all) struct`
+/// `T` via `FromStruct[T]` and `All[FromStruct[T], @query.QueryKey]`.
+#graft.monomorph
+pub fn[T] hash_struct_key(
+  s : T,
+  hasher : Hasher,
+) -> Unit where All[FromStruct[T], @query.QueryKey] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => hash_row_key[R](@tuple.from_struct(s), hasher)
+    P : Tuple => hash_tuple_key[P](@tuple.from_struct(s), hasher)
+    _ =>
+      @graft.compile_error!(
+        "cambium/row::hash_struct_key requires an accessible struct",
+      )
+  }
+}
+
+///|
+/// Nominal `Eq + Hash` memo-key wrapper backed by monomorphized structural
+/// `FromStruct[T]` / `NamedTuple` / `Tuple` equality and hashing functions.
+struct StructKey[T] {
+  value : T
+  eq_fn : (T, T) -> Bool
+  hash_fn : (T, Hasher) -> Unit
+}
+
+///|
+/// Returns the wrapped key payload.
+pub fn[T] StructKey::value(self : StructKey[T]) -> T {
+  self.value
+}
+
+///|
+pub impl[T] Eq for StructKey[T] with fn equal(self, other) {
+  (self.eq_fn)(self.value, other.value)
+}
+
+///|
+pub impl[T] Hash for StructKey[T] with fn hash_combine(self, hasher) {
+  (self.hash_fn)(self.value, hasher)
+}
+
+///|
+#doc(hidden)
+pub fn[T] make_struct_key(
+  value : T,
+  eq_fn : (T, T) -> Bool,
+  hash_fn : (T, Hasher) -> Unit,
+) -> StructKey[T] {
+  { value, eq_fn, hash_fn, }
+}
+
+///|
+/// Wraps any accessible `pub(all) struct` `T` into an `Eq + Hash` `StructKey[T]`
+/// using monomorphized `FromStruct[T]` + `All[FromStruct[T], @query.QueryKey]`.
+#graft.monomorph
+pub fn[T] struct_key(
+  value : T,
+) -> StructKey[T] where All[FromStruct[T], @query.QueryKey] {
+  let k : StructKey[T] = make_struct_key(
+    value,
+    (a : T, b : T) => eq_struct_key[T](a, b),
+    (x : T, h : Hasher) => hash_struct_key[T](x, h),
+  )
+  k
+}
+
+///|
+/// Wraps any `NamedTuple` row `R` into an `Eq + Hash` `StructKey[R]` using
+/// monomorphized `All[R, @query.QueryKey]`.
+#graft.monomorph
+pub fn[R : NamedTuple] row_key(
+  value : R,
+) -> StructKey[R] where All[R, @query.QueryKey] {
+  let k : StructKey[R] = make_struct_key(
+    value,
+    (a : R, b : R) => eq_row_key[R](a, b),
+    (x : R, h : Hasher) => hash_row_key[R](x, h),
+  )
+  k
+}
+
+///|
+/// Wraps any positional `Tuple` `T` (of arbitrary arity) into an `Eq + Hash`
+/// `StructKey[T]` using monomorphized `All[T, @query.QueryKey]`.
+#graft.monomorph
+pub fn[T : Tuple] tuple_key(
+  value : T,
+) -> StructKey[T] where All[T, @query.QueryKey] {
+  let k : StructKey[T] = make_struct_key(
+    value,
+    (a : T, b : T) => eq_tuple_key[T](a, b),
+    (x : T, h : Hasher) => hash_tuple_key[T](x, h),
+  )
+  k
+}
+
+///|
+/// Incremental memo table keyed by any structural `pub(all) struct` or
+/// `NamedTuple` row (zero `#derive(Eq, Hash)` required on the key type).
+struct StructMemo[K, V] {
+  memo : @cambium.Memo[StructKey[K], V]
+  pack : (K) -> StructKey[K]
+}
+
+///|
+#doc(hidden)
+pub fn[K, V] make_struct_memo(
+  memo : @cambium.Memo[StructKey[K], V],
+  pack : (K) -> StructKey[K],
+) -> StructMemo[K, V] {
+  { memo, pack, }
+}
+
+///|
+/// Evaluates `key`, recording dependencies and performing early cutoff.
+pub fn[K, V] StructMemo::get(
+  self : StructMemo[K, V],
+  key : K,
+) -> V raise @cambium.CambiumError {
+  self.memo.get((self.pack)(key))
+}
+
+///|
+/// Peeks at the cached value for `key` without recomputing.
+pub fn[K, V] StructMemo::peek(self : StructMemo[K, V], key : K) -> V? {
+  self.memo.peek((self.pack)(key))
+}
+
+///|
+/// Explains why `key` is fresh or stale.
+pub fn[K, V] StructMemo::explain(
+  self : StructMemo[K, V],
+  key : K,
+) -> @cambium.ExplainReport {
+  self.memo.explain((self.pack)(key))
+}
+
+///|
+/// Evicts `key` from the underlying memo table.
+pub fn[K, V] StructMemo::evict(
+  self : StructMemo[K, V],
+  key : K,
+) -> Bool raise @cambium.CambiumError {
+  self.memo.evict((self.pack)(key))
+}
+
+///|
+/// Returns the number of cached entries.
+pub fn[K, V] StructMemo::length(self : StructMemo[K, V]) -> Int32 {
+  self.memo.length()
+}
+
+///|
+/// Creates a `StructMemo[K, V]` keyed by any accessible `pub(all) struct` `K`
+/// (even without `#derive(Eq, Hash)`) using ambient `using (rt : @cambium.Runtime)`.
+#graft.monomorph
+pub fn[K, V : Eq] memo_struct_key(
+  name : String,
+  compute : (K) -> V raise @cambium.CambiumError,
+) using (
+  rt : @cambium.Runtime,
+) -> StructMemo[K, V] where All[FromStruct[K], @query.QueryKey] {
+  let eq_f = (a : K, b : K) => eq_struct_key[K](a, b)
+  let hash_f = (x : K, h : Hasher) => hash_struct_key[K](x, h)
+  let pack = (k : K) => make_struct_key(k, eq_f, hash_f)
+  let m = rt.new_memo(name~, (sk : StructKey[K]) => compute(sk.value()))
+  let out : StructMemo[K, V] = make_struct_memo(m, pack)
+  out
+}
+
+///|
+/// Creates a `StructMemo[R, V]` keyed directly by a `NamedTuple` row `R`
+/// using ambient `using (rt : @cambium.Runtime)`.
+#graft.monomorph
+pub fn[R : NamedTuple, V : Eq] memo_row_key(
+  name : String,
+  compute : (R) -> V raise @cambium.CambiumError,
+) using (
+  rt : @cambium.Runtime,
+) -> StructMemo[R, V] where All[R, @query.QueryKey] {
+  let eq_f = (a : R, b : R) => eq_row_key[R](a, b)
+  let hash_f = (x : R, h : Hasher) => hash_row_key[R](x, h)
+  let pack = (r : R) => make_struct_key(r, eq_f, hash_f)
+  let m = rt.new_memo(name~, (sk : StructKey[R]) => compute(sk.value()))
+  let out : StructMemo[R, V] = make_struct_memo(m, pack)
+  out
+}

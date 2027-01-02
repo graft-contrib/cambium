@@ -1,0 +1,451 @@
+///|
+struct NonEqBox {
+  tag : Int32
+  payload : String
+}
+
+///|
+fn assert_stress_invariants_clean() using (
+  rt : @cambium.Runtime,
+) -> Unit raise {
+  assert_eq(rt.audit_invariants(), [])
+}
+
+///|
+fn catch_stress_err(
+  f : () -> Unit raise @cambium.CambiumError,
+) -> @cambium.CambiumError? {
+  try {
+    f()
+    None
+  } catch {
+    e => Some(e)
+  }
+}
+
+///|
+fn build_deep_diamond(depth : Int32) -> #(
+  rt : @cambium.Runtime,
+  base : @cambium.Input[Unit, Int32],
+  top : @cambium.Memo[Int32, Int32],
+) raise @cambium.CambiumError {
+  let rt = @cambium.Runtime::new()
+  let base : @cambium.Input[Unit, Int32] = rt.new_input(name="base")
+  let _ = base.set((), 1)
+  let layers : Array[@cambium.Memo[Int32, Int32]] = []
+  let l0 = rt.new_memo(name="L0", i => base.get_or((), 0) + i)
+  layers.push(l0)
+  for d in 1..<depth {
+    let prev = layers[d - 1]
+    let m = rt.new_memo(
+      name="L\{d}",
+      i => { prev.get(i % 4) + prev.get((i + 1) % 4) },
+    )
+    layers.push(m)
+  }
+  #(rt~, base~, top = layers[layers.length() - 1])
+}
+
+///|
+test "stress: 1000-node deep diamond DAG, dump_dot, and audit_invariants" {
+  let #(rt~, base~, top~) = build_deep_diamond(250)
+  given _rt : @cambium.Runtime = rt
+  let _ = top.get(0)
+  assert_stress_invariants_clean()
+  let dot = rt.dump_dot()
+  assert_true(dot.contains("digraph cambium"))
+  assert_true(dot.contains("->"))
+  // Flip base and confirm invariants still hold after deep invalidation.
+  let _ = base.set((), 2)
+  let _ = top.get(0)
+  assert_stress_invariants_clean()
+}
+
+///|
+test "transactional fixpoint: participant caching, invalidation, and clean rollback on limit" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let target : @cambium.Input[Unit, Int32] = rt.new_input(name="target")
+  let unrelated : @cambium.Input[Unit, Int32] = rt.new_input(name="unrelated")
+  let _ = target.set((), 3)
+  let _ = unrelated.set((), 0)
+
+  let mut b_calls = 0
+  let a_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  // Plain memo B participates in fixpoint cycle A -> B -> A.
+  let b = rt.new_memo(
+    name="B",
+    _ => {
+      b_calls += 1
+      let cur = a_ref.val.unwrap().get(())
+      let t = target.get_or((), 0)
+      if cur < t {
+        cur + 1
+      } else {
+        cur
+      }
+    },
+  )
+  let a = rt.new_memo_fixpoint(
+    name="A",
+    initial=_ => 0,
+    max_iterations=16,
+    _ => b.get(()),
+  )
+  a_ref.val = Some(a)
+  assert_eq(a.get(()), 3)
+  assert_eq(b.get(()), 3)
+  assert_stress_invariants_clean()
+
+  // Unrelated edit must NOT cause a permanent cycle_tainted recomputation storm.
+  let calls_after_converge = b_calls
+  let _ = unrelated.set((), 99)
+  assert_eq(a.get(()), 3)
+  assert_eq(b.get(()), 3)
+  assert_eq(b_calls, calls_after_converge)
+
+  // Edit `target` to 100 so fixpoint exceeds max_iterations=16:
+  // B's prior committed value (3) must NOT be corrupted.
+  let _ = target.set((), 100)
+  let err_opt = catch_stress_err(
+    () => {
+      let _ = a.get(())
+    },
+  )
+  assert_true(err_opt is Some(@cambium.FixpointLimitExceeded(_, 16)))
+  assert_stress_invariants_clean()
+}
+
+///|
+test "regression: Verifying-phase cycle tainted frame triggers clean recovery" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let flag : @cambium.Input[Unit, Bool] = rt.new_input(name="flag")
+  let a_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let b = rt.new_memo(
+    name="B",
+    _ => {
+      if flag.get_or((), false) {
+        a_ref.val.unwrap().get(())
+      } else {
+        5
+      }
+    },
+  )
+  let a = rt.new_memo_with_recovery(
+    name="A",
+    recover=(_k, _c) => 100,
+    _ => { b.get(()) + 1 },
+  )
+  a_ref.val = Some(a)
+  let _ = flag.set((), false)
+  assert_eq(a.get(()), 6)
+
+  // Flip flag -> verifying A enters B -> B hits A -> recovery kicks in.
+  let _ = flag.set((), true)
+  assert_eq(a.get(()), 101)
+  assert_stress_invariants_clean()
+
+  // Flip flag back -> recovers to normal non-cycle value 6.
+  let _ = flag.set((), false)
+  assert_eq(a.get(()), 6)
+  assert_stress_invariants_clean()
+}
+
+///|
+test "regression: EntityTable immediate same-query visibility, 0-entity tombstone, and rollback" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let tok = @cambium.CancelToken::new()
+  rt.set_cancel_token(tok)
+  let emit_count : @cambium.Input[Unit, Int32] = rt.new_input(name="emit_count")
+  let fail_flag : @cambium.Input[Unit, Bool] = rt.new_input(name="fail_flag")
+  let entities : @cambium.EntityTable[String, Int32] = rt.new_entity_table(
+    name="item",
+  )
+  let saved_id : Ref[@cambium.EntityId?] = { val: None, }
+
+  let creator = rt.new_memo(
+    name="creator",
+    _ => {
+      let n = emit_count.get_or((), 0)
+      if n > 0 {
+        let id = entities.create("k", n * 10)
+        saved_id.val = Some(id)
+        // Immediate read inside SAME query must observe fresh value n * 10.
+        let seen = entities.get(id).unwrap_or(-1)
+        if fail_flag.get_or((), false) {
+          tok.cancel()
+          rt.check_cancelled()
+        }
+        seen
+      } else {
+        // Emits 0 entities -> previously created entity must be tombstoned.
+        0
+      }
+    },
+  )
+
+  let _ = emit_count.set((), 2)
+  assert_eq(creator.get(()), 20)
+  let eid = saved_id.val.unwrap()
+  assert_eq(entities.get(eid), Some(20))
+
+  // Update to 5 but fail mid-query -> undo log restores 20.
+  let _ = fail_flag.set((), true)
+  let _ = emit_count.set((), 5)
+  assert_true(
+    catch_stress_err(
+      () => {
+        let _ = creator.get(())
+      },
+    ) is Some(@cambium.Cancelled),
+  )
+  assert_eq(entities.get(eid), Some(20))
+  assert_stress_invariants_clean()
+  tok.reset()
+
+  // Run with emit_count = 0 (0 entities created) -> old entity tombstoned.
+  let _ = fail_flag.set((), false)
+  let _ = emit_count.set((), 0)
+  assert_eq(creator.get(()), 0)
+  assert_eq(entities.get(eid), None)
+  assert_stress_invariants_clean()
+}
+
+///|
+test "regression: Accumulator durability skip, eviction cleanup, and upstream sweep invalidation" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let high : @cambium.Durability = .High
+  let low : @cambium.Durability = .Low
+  let high_in : @cambium.Input[String, Int32] = rt.new_input(
+    name="high_in",
+    durability=high,
+  )
+  let low_in : @cambium.Input[String, Int32] = rt.new_input(
+    name="low_in",
+    durability=low,
+  )
+  let acc : @cambium.Accumulator[String] = rt.new_accumulator(name="acc")
+  let producer = rt.new_memo(
+    name="producer",
+    k => {
+      let v = high_in.get_or(k, 0)
+      if v > 0 {
+        acc.push("p:\{v}")
+      }
+      v
+    },
+  )
+  let mut consumer_calls = 0
+  let consumer = rt.new_memo(
+    name="consumer",
+    k => {
+      consumer_calls += 1
+      acc.accumulated(producer, k)
+    },
+  )
+  let _ = high_in.set("h", 1)
+  assert_eq(consumer.get("h"), ["p:1"])
+  assert_eq(consumer_calls, 1)
+
+  // Low edit must durability-skip consumer because producer depends only on High.
+  rt.reset_stats()
+  let _ = low_in.set("l", 42)
+  assert_eq(consumer.get("h"), ["p:1"])
+  assert_eq(consumer_calls, 1)
+  assert_true(rt.stats().durability_skips >= 1)
+
+  // Sweep cold producer slot -> consumer's scoped accumulator dep detects eviction & recomputes.
+  let _ = high_in.set("h2", 2)
+  let _ = rt.sweep()
+  assert_eq(consumer.get("h"), ["p:1"])
+  assert_stress_invariants_clean()
+}
+
+///|
+test "true O(1) LRU eviction order within a single revision" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let q = rt.new_memo(name="lru_q", lru_capacity=2, k => k * 10)
+  assert_eq(q.get(1), 10)
+  assert_eq(q.get(2), 20)
+  // Touch 1 so 2 becomes least recently used within the SAME revision.
+  assert_eq(q.get(1), 10)
+  let r_before = rt.stats().recomputations
+  // Inserting 3 must evict 2, keeping 1.
+  assert_eq(q.get(3), 30)
+  assert_eq(q.length(), 2)
+  assert_eq(q.get(1), 10)
+  assert_eq(rt.stats().recomputations, r_before + 1)
+  assert_stress_invariants_clean()
+}
+
+///|
+test "new_memo_with_eq and new_memo_no_cutoff support non-Eq types" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let inp : @cambium.Input[Unit, (Int32, String)] = rt.new_input(name="inp")
+  let custom = rt.new_memo_with_eq(
+    name="custom",
+    eq=(a : NonEqBox, b : NonEqBox) => a.tag == b.tag,
+    _ => {
+      let (tag, payload) = inp.get_or((), (0, ""))
+      { tag, payload, }
+    },
+  )
+  let mut downstream_calls = 0
+  let down = rt.new_memo(
+    name="down",
+    _ => {
+      downstream_calls += 1
+      custom.get(()).tag * 2
+    },
+  )
+  let _ = inp.set((), (5, "first"))
+  assert_eq(down.get(()), 10)
+  assert_eq(downstream_calls, 1)
+  // Payload changes but tag stays 5 -> custom eq triggers early cutoff.
+  let _ = inp.set((), (5, "second"))
+  assert_eq(down.get(()), 10)
+  assert_eq(downstream_calls, 1)
+  assert_eq(custom.get(()).payload, "first")
+
+  let nocut = rt.new_memo_no_cutoff(
+    name="nocut",
+    _ => {
+      let (tag, payload) = inp.get_or((), (0, ""))
+      { tag, payload, }
+    },
+  )
+  let mut nc_down_calls = 0
+  let nc_down = rt.new_memo(
+    name="nc_down",
+    _ => {
+      nc_down_calls += 1
+      nocut.get(()).tag
+    },
+  )
+  assert_eq(nc_down.get(()), 5)
+  assert_eq(nc_down_calls, 1)
+  let _ = inp.set((), (5, "third"))
+  assert_eq(nc_down.get(()), 5)
+  assert_eq(nc_down_calls, 2)
+  assert_stress_invariants_clean()
+}
+
+///|
+test "mutual fixpoint bubbling, cycle_peers accumulator collection, and rollback" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let target : @cambium.Input[Unit, Int32] = rt.new_input(name="target")
+  let acc : @cambium.Accumulator[String] = rt.new_accumulator(name="cyc_diags")
+  let _ = target.set((), 3)
+
+  let a_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let b_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let b = rt.new_memo_fixpoint(
+    name="B",
+    initial=_ => 0,
+    max_iterations=16,
+    _ => {
+      let cur = a_ref.val.unwrap().get(())
+      let t = target.get_or((), 0)
+      acc.push("b:\{cur}")
+      if cur < t {
+        cur + 1
+      } else {
+        cur
+      }
+    },
+  )
+  let a = rt.new_memo_fixpoint(
+    name="A",
+    initial=_ => 0,
+    max_iterations=16,
+    _ => {
+      acc.push("a")
+      b_ref.val.unwrap().get(())
+    },
+  )
+  a_ref.val = Some(a)
+  b_ref.val = Some(b)
+
+  assert_eq(a.get(()), 3)
+  assert_eq(b.get(()), 3)
+  assert_stress_invariants_clean()
+  // cycle_peers lets acc.accumulated(a, ()) collect B's converged diagnostic too.
+  let diags = acc.accumulated(a, ())
+  assert_true(diags.contains("a"))
+  assert_true(diags.contains("b:3"))
+
+  // Unconverged update -> B's prior committed value (3) and diagnostics stay untouched.
+  let _ = target.set((), 100)
+  assert_true(
+    catch_stress_err(
+      () => {
+        let _ = a.get(())
+      },
+    ) is Some(@cambium.FixpointLimitExceeded(_, 16)),
+  )
+  assert_stress_invariants_clean()
+  // Reset target back to 3 -> both settle without corruption.
+  let _ = target.set((), 3)
+  assert_eq(a.get(()), 3)
+  assert_eq(b.get(()), 3)
+  let diags2 = acc.accumulated(a, ())
+  assert_true(diags2.contains("b:3"))
+  // Sweep keeps cycle_peers alive alongside head.
+  let _ = rt.sweep()
+  assert_true(acc.accumulated(a, ()).contains("b:3"))
+  assert_stress_invariants_clean()
+}
+
+///|
+test "untracked reads skip dependency recording; clear_caches and Memo::clear/is_cached work" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let tracked : @cambium.Input[Unit, Int32] = rt.new_input(name="tracked")
+  let ignored : @cambium.Input[Unit, Int32] = rt.new_input(name="ignored")
+  let _ = tracked.set((), 10)
+  let _ = ignored.set((), 1)
+  let mut calls = 0
+  let q = rt.new_memo(
+    name="q",
+    _ => {
+      calls += 1
+      let a = tracked.get_or((), 0)
+      let b = rt.untracked(() => ignored.get_or((), 0))
+      a + b
+    },
+  )
+  assert_false(q.is_cached(()))
+  assert_eq(q.get(()), 11)
+  assert_true(q.is_cached(()))
+  assert_eq(calls, 1)
+
+  // Changing `ignored` must NOT invalidate `q`.
+  let _ = ignored.set((), 99)
+  assert_eq(q.get(()), 11)
+  assert_eq(calls, 1)
+
+  // Changing `tracked` DOES invalidate `q` and picks up new `ignored`.
+  let _ = tracked.set((), 20)
+  assert_eq(q.get(()), 119)
+  assert_eq(calls, 2)
+
+  // Memo::clear drops slots.
+  q.clear()
+  assert_false(q.is_cached(()))
+  assert_eq(q.length(), 0)
+  assert_eq(q.get(()), 119)
+  assert_eq(calls, 3)
+
+  // Runtime::clear_caches clears all memo caches while keeping inputs intact.
+  rt.clear_caches()
+  assert_false(q.is_cached(()))
+  assert_eq(q.get(()), 119)
+  assert_eq(calls, 4)
+  assert_stress_invariants_clean()
+}

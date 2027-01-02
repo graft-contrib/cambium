@@ -1,0 +1,183 @@
+///|
+/// Errors raised by incremental query execution, cancellation, or invalid mutations.
+#derive(Debug, Eq)
+pub suberror CambiumError {
+  Cycle(Array[String])
+  MutationDuringQuery(String)
+  Cancelled
+  FixpointLimitExceeded(String, Int32)
+}
+
+///|
+pub impl Show for CambiumError with fn output(
+  self : CambiumError,
+  logger : &Logger,
+) -> Unit {
+  match self {
+    Cycle(chain) => {
+      logger.write_string("query cycle detected: ")
+      for i in 0..<chain.length() {
+        if i > 0 {
+          logger.write_string(" -> ")
+        }
+        logger.write_string(chain[i])
+      }
+    }
+    MutationDuringQuery(msg) => {
+      logger.write_string("mutation during active query: ")
+      logger.write_string(msg)
+    }
+    Cancelled => logger.write_string("query cancelled")
+    FixpointLimitExceeded(name, limit) =>
+      logger.write_string(
+        "fixpoint query '\{name}' exceeded iteration limit (\{limit})",
+      )
+  }
+}
+
+///|
+const Durability = @cambium_gen.durability_lattice! { Low, Medium, High }
+
+///|
+const Revision = @cambium_gen.revision_stamp! { prefix = "R"; floor = 1; }
+
+///|
+const Stats = @cambium_gen.stats_counters! {
+  recomputations,
+  cache_hits,
+  durability_skips,
+  deep_verifications,
+  early_cutoffs,
+  input_changes,
+  cancellations,
+  cycle_recoveries,
+  fixpoint_iterations,
+  sweeps
+}
+
+///|
+/// Summary of entries reclaimed by `Runtime::sweep()`.
+#derive(Debug, Eq)
+pub(all) struct SweepStats {
+  evicted_memos : Int32
+  evicted_inputs : Int32
+  evicted_entities : Int32
+}
+
+///|
+/// Structured trace events emitted to an optional `Runtime` observer.
+#derive(Debug, Eq)
+pub(all) enum Event {
+  DidSetInput(name~ : String, revision~ : Revision, durability~ : Durability)
+  WillExecute(query~ : String)
+  DidValidateMemo(query~ : String, via_durability~ : Bool)
+  DidEarlyCutoff(query~ : String)
+  DidRecompute(query~ : String, revision~ : Revision)
+  DidDetectCycle(chain~ : Array[String])
+  DidRecoverCycle(query~ : String, iterations~ : Int32)
+  DidCancel
+  DidSweep(stats~ : SweepStats)
+}
+
+///|
+/// Cooperative cancellation flag shared with a `Runtime`.
+#derive(Debug)
+struct CancelToken {
+  mut cancelled : Bool
+}
+
+///|
+/// Creates an uncancelled `CancelToken`.
+pub fn CancelToken::new() -> CancelToken {
+  { cancelled: false, }
+}
+
+///|
+/// Requests cooperative cancellation of in-flight queries.
+pub fn CancelToken::cancel(self : CancelToken) -> Unit {
+  self.cancelled = true
+}
+
+///|
+/// Clears a previous cancellation request so the token can be reused.
+pub fn CancelToken::reset(self : CancelToken) -> Unit {
+  self.cancelled = false
+}
+
+///|
+/// Returns `true` if cancellation has been requested.
+pub fn CancelToken::is_cancelled(self : CancelToken) -> Bool {
+  self.cancelled
+}
+
+///|
+/// Direct dependency snapshot inside an `ExplainReport`.
+#derive(Debug, Eq)
+pub(all) struct DepInfo {
+  label : String
+  changed_at : Revision
+  durability : Durability
+  stale : Bool
+}
+
+///|
+/// Diagnostic explanation of why a memoized query is cached or stale.
+#derive(Debug, Eq)
+pub(all) struct ExplainReport {
+  query : String
+  initialized : Bool
+  verified_at : Revision
+  changed_at : Revision
+  durability : Durability
+  stale : Bool
+  reason : String
+  deps : Array[DepInfo]
+}
+
+///|
+/// Compact unique identifier for an input, memo, accumulator scope, or entity slot.
+#@cambium_gen.packed_dep_id
+priv struct DepId {
+  table_id : Int32
+  slot_idx : Int32
+}
+
+///|
+/// Escapes a string for safe inclusion inside a Graphviz DOT double-quoted label.
+fn dot_escape(s : String) -> String {
+  let buf = StringBuilder()
+  for ch in s {
+    match ch {
+      '"' => buf.write_string("\\\"")
+      '\\' => buf.write_string("\\\\")
+      '\n' => buf.write_string("\\n")
+      '\r' => ()
+      _ => buf.write_char(ch)
+    }
+  }
+  buf.to_string()
+}
+
+///|
+/// Table-level vtable registered once per table in `Runtime`, eliminating
+/// per-read closure allocations on dependency tracking hot paths.
+priv struct TableOps {
+  verify : (Int32) -> Int64 raise CambiumError
+  durability : (Int32) -> Durability
+  walk_deps : (Int32, (DepId) -> Unit, Map[UInt64, Bool]) -> Unit
+  label : (Int32) -> String
+  changed_at : (Int32) -> Int64
+  deps_changed_at : (Int32) -> Int64
+  invalidate_verified_at : (Int32) -> Unit
+  exists : (Int32) -> Bool
+  mark_live : (Int64, Map[UInt64, Bool]) -> Unit
+  sweep : (Int64, Map[UInt64, Bool]) -> #(
+    memos : Int32,
+    inputs : Int32,
+    entities : Int32,
+  )
+  clear_cache : () -> Unit
+  audit : () -> Array[String]
+  collect_dot : (StringBuilder) -> Unit
+  collect_snapshot : (Array[SnapshotNode]) -> Unit
+}

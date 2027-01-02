@@ -1,0 +1,413 @@
+///|
+priv struct InputSlot[V] {
+  slot_idx : Int32
+  mut value : V?
+  mut changed_at : Int64
+  mut last_accessed_at : Int64
+  mut durability : Durability
+}
+
+///|
+/// Sentinel slot index representing the structural key-set of an `Input` table.
+const INPUT_KEYS_SLOT_IDX : Int32 = -1
+
+///|
+/// Tracked base input table mapping keys `K` to mutable values `V`.
+///
+/// Missing keys are tracked identically to present keys so inserting a new key
+/// invalidates any query that previously observed `None`.
+struct Input[K, V] {
+  rt : Runtime
+  table_id : Int32
+  name : String
+  default_durability : Durability
+  slots : Map[K, InputSlot[V]]
+  by_idx : Map[Int32, (K, InputSlot[V])]
+  mut next_slot : Int32
+  mut keys_changed_at : Int64
+  mut keys_durability : Durability
+}
+
+///|
+/// Creates a new `Input` table attached to this `Runtime`.
+pub fn[K : Eq + Hash, V] Runtime::new_input(
+  self : Runtime,
+  name~ : String = "input",
+  durability~ : Durability = Durability::Low,
+) -> Input[K, V] {
+  let table_id = self.register_table(noop_table_ops())
+  let tbl : Input[K, V] = {
+    rt: self,
+    table_id,
+    name,
+    default_durability: durability,
+    slots: Map([]),
+    by_idx: Map([]),
+    next_slot: 0,
+    keys_changed_at: 1L,
+    keys_durability: durability,
+  }
+  self.set_table_ops(
+    table_id,
+    {
+      verify: idx => {
+        if idx == INPUT_KEYS_SLOT_IDX {
+          return tbl.keys_changed_at
+        }
+        match tbl.by_idx.get(idx) {
+          Some((_, slot)) => {
+            slot.last_accessed_at = self.revision
+            slot.changed_at
+          }
+          None => self.revision
+        }
+      },
+      durability: idx => {
+        if idx == INPUT_KEYS_SLOT_IDX {
+          return tbl.keys_durability
+        }
+        match tbl.by_idx.get(idx) {
+          Some((_, slot)) => slot.durability
+          None => Durability::Low
+        }
+      },
+      walk_deps: (_idx, _visit, _seen) => (),
+      label: idx => {
+        if idx == INPUT_KEYS_SLOT_IDX {
+          "\{tbl.name}@keys"
+        } else {
+          "\{tbl.name}#\{idx}"
+        }
+      },
+      changed_at: idx => {
+        if idx == INPUT_KEYS_SLOT_IDX {
+          return tbl.keys_changed_at
+        }
+        match tbl.by_idx.get(idx) {
+          Some((_, slot)) => slot.changed_at
+          None => self.revision
+        }
+      },
+      deps_changed_at: _ => 1L,
+      invalidate_verified_at: _ => (),
+      exists: idx => idx == INPUT_KEYS_SLOT_IDX || tbl.by_idx.contains(idx),
+      mark_live: (_cutoff, _live) => (),
+      sweep: (cutoff, live) => {
+        let dead : Array[(K, Int32)] = []
+        for k, slot in tbl.slots {
+          let dk = DepId::{
+            table_id: tbl.table_id,
+            slot_idx: slot.slot_idx,
+          }.key()
+          if slot.value is None &&
+            !live.contains(dk) &&
+            slot.changed_at < cutoff &&
+            slot.last_accessed_at < cutoff {
+            dead.push((k, slot.slot_idx))
+          }
+        }
+        for pair in dead {
+          tbl.slots.remove(pair.0)
+          tbl.by_idx.remove(pair.1)
+        }
+        #(memos = 0, inputs = dead.length(), entities = 0)
+      },
+      clear_cache: () => (),
+      audit: () => {
+        let issues : Array[String] = []
+        if tbl.slots.length() != tbl.by_idx.length() {
+          issues.push(
+            "input '\{tbl.name}' slots (\{tbl.slots.length()}) != by_idx (\{tbl.by_idx.length()})",
+          )
+        }
+        issues
+      },
+      collect_dot: out => {
+        let esc_name = dot_escape(tbl.name)
+        for idx, pair in tbl.by_idx {
+          let slot = pair.1
+          let node = DepId::{
+            table_id: tbl.table_id,
+            slot_idx: idx,
+          }.dot_node()
+          out.write_string(
+            "  \"\{node}\" [shape=box, label=\"\{esc_name}#\{idx}\\nR\{slot.changed_at} \{slot.durability}\"];\n",
+          )
+        }
+      },
+      collect_snapshot: out => {
+        for idx, pair in tbl.by_idx {
+          let slot = pair.1
+          out.push(
+            {
+              kind: SnapshotNodeKind::Input,
+              table: tbl.name,
+              label: "\{tbl.name}#\{idx}",
+              changed_at: Revision::from_raw(slot.changed_at),
+              verified_at: Revision::from_raw(slot.changed_at),
+              durability: slot.durability,
+              live: slot.value is Some(_),
+              deps: [],
+            },
+          )
+        }
+      },
+    },
+  )
+  tbl
+}
+
+///|
+fn[K : Eq + Hash, V] Input::ensure_slot(
+  self : Input[K, V],
+  key : K,
+) -> InputSlot[V] {
+  given _rt : Runtime = self.rt
+  match self.slots.get(key) {
+    Some(slot) => slot
+    None => {
+      let slot_idx = self.next_slot
+      self.next_slot += 1
+      let slot : InputSlot[V] = {
+        slot_idx,
+        value: None,
+        changed_at: 1L,
+        last_accessed_at: rt_revision(),
+        durability: self.default_durability,
+      }
+      self.slots[key] = slot
+      self.by_idx[slot_idx] = (key, slot)
+      slot
+    }
+  }
+}
+
+///|
+/// Sets `key` to `value` (optionally overriding durability).
+///
+/// Returns `false` without bumping the revision when both value and durability
+/// are unchanged. Raises `CambiumError::MutationDuringQuery` if called inside a query.
+pub fn[K : Eq + Hash, V : Eq] Input::set(
+  self : Input[K, V],
+  key : K,
+  value : V,
+  durability? : Durability,
+) -> Bool raise CambiumError {
+  given _rt : Runtime = self.rt
+  rt_guard_outside_query(self.name)
+  let slot = self.ensure_slot(key)
+  let next_dur = match durability {
+    Some(d) => d
+    None => self.default_durability
+  }
+  match slot.value {
+    Some(old) => if old == value && slot.durability == next_dur { return false }
+    None => ()
+  }
+  let was_absent = slot.value is None
+  let rev = rt_bump_revision(slot.durability.max(next_dur), self.name)
+  slot.value = Some(value)
+  slot.changed_at = rev
+  slot.last_accessed_at = rev
+  slot.durability = next_dur
+  if was_absent {
+    self.keys_changed_at = rev
+    self.keys_durability = self.keys_durability.min(next_dur)
+  }
+  true
+}
+
+///|
+/// Updates the durability of `key` without modifying its value.
+/// Returns `false` if `key` is absent or already has `durability`.
+pub fn[K : Eq + Hash, V] Input::set_durability(
+  self : Input[K, V],
+  key : K,
+  durability : Durability,
+) -> Bool raise CambiumError {
+  given _rt : Runtime = self.rt
+  rt_guard_outside_query(self.name)
+  match self.slots.get(key) {
+    None => false
+    Some(slot) =>
+      if slot.durability == durability {
+        false
+      } else {
+        let rev = rt_bump_revision(slot.durability.max(durability), self.name)
+        slot.durability = durability
+        slot.changed_at = rev
+        slot.last_accessed_at = rev
+        self.keys_durability = self.keys_durability.min(durability)
+        true
+      }
+  }
+}
+
+///|
+/// Returns the current durability of `key` if a slot exists.
+pub fn[K : Eq + Hash, V] Input::durability(
+  self : Input[K, V],
+  key : K,
+) -> Durability? {
+  self.slots.get(key).map(s => s.durability)
+}
+
+///|
+/// Removes `key`, returning `true` if a value was present.
+///
+/// Raises `CambiumError::MutationDuringQuery` if called inside a query.
+pub fn[K : Eq + Hash, V] Input::remove(
+  self : Input[K, V],
+  key : K,
+) -> Bool raise CambiumError {
+  given _rt : Runtime = self.rt
+  rt_guard_outside_query(self.name)
+  match self.slots.get(key) {
+    None => false
+    Some(slot) =>
+      match slot.value {
+        None => false
+        Some(_) => {
+          let rev = rt_bump_revision(slot.durability, self.name)
+          slot.value = None
+          slot.changed_at = rev
+          slot.last_accessed_at = rev
+          self.keys_changed_at = rev
+          true
+        }
+      }
+  }
+}
+
+///|
+/// Removes all live keys from this `Input` table under a single revision bump.
+///
+/// Raises `CambiumError::MutationDuringQuery` if called inside a query.
+pub fn[K, V] Input::clear(self : Input[K, V]) -> Unit raise CambiumError {
+  given _rt : Runtime = self.rt
+  rt_guard_outside_query(self.name)
+  let live_slots : Array[InputSlot[V]] = []
+  let mut max_dur : Durability = Durability::Low
+  for _, slot in self.slots {
+    if slot.value is Some(_) {
+      live_slots.push(slot)
+      max_dur = max_dur.max(slot.durability)
+    }
+  }
+  if live_slots.is_empty() {
+    return
+  }
+  let rev = rt_bump_revision(max_dur, self.name)
+  for slot in live_slots {
+    slot.value = None
+    slot.changed_at = rev
+    slot.last_accessed_at = rev
+  }
+  self.keys_changed_at = rev
+}
+
+///|
+/// Returns all currently present keys, recording a structural key-set dependency
+/// (invalidated only when keys are inserted or removed, not when values change).
+pub fn[K, V] Input::keys(self : Input[K, V]) -> Array[K] {
+  given _rt : Runtime = self.rt
+  let dep_id : DepId = {
+    table_id: self.table_id,
+    slot_idx: INPUT_KEYS_SLOT_IDX,
+  }
+  rt_record_dep(dep_id, self.keys_durability)
+  let out : Array[K] = []
+  for k, slot in self.slots {
+    if slot.value is Some(_) {
+      out.push(k)
+    }
+  }
+  out
+}
+
+///|
+/// Returns the count of keys currently holding a value (excluding removed tombstones).
+pub fn[K, V] Input::live_length(self : Input[K, V]) -> Int32 {
+  let mut count : Int32 = 0
+  for _, slot in self.slots {
+    if slot.value is Some(_) {
+      count += 1
+    }
+  }
+  count
+}
+
+///|
+/// Reads `key`, recording a zero-allocation dependency in the active query if any.
+pub fn[K : Eq + Hash, V] Input::get(self : Input[K, V], key : K) -> V? {
+  given _rt : Runtime = self.rt
+  let slot = self.ensure_slot(key)
+  slot.last_accessed_at = rt_revision()
+  let dep_id : DepId = { table_id: self.table_id, slot_idx: slot.slot_idx, }
+  rt_record_dep(dep_id, slot.durability)
+  slot.value
+}
+
+///|
+/// Returns `true` when `key` currently has a value, recording a dependency.
+pub fn[K : Eq + Hash, V] Input::contains(self : Input[K, V], key : K) -> Bool {
+  self.get(key) is Some(_)
+}
+
+///|
+/// Reads `key` or returns `default` when absent, recording a dependency.
+pub fn[K : Eq + Hash, V] Input::get_or(
+  self : Input[K, V],
+  key : K,
+  default : V,
+) -> V {
+  match self.get(key) {
+    Some(v) => v
+    None => default
+  }
+}
+
+///|
+/// Returns the number of tracked slots in this input table.
+pub fn[K, V] Input::length(self : Input[K, V]) -> Int32 {
+  self.slots.length()
+}
+
+///|
+/// Exports all live `(key, value, durability)` entries without recording a
+/// query dependency, for offline inspection or external persistence.
+pub fn[K, V] Input::export_entries(self : Input[K, V]) -> Array[(
+  K,
+  V,
+  Durability,
+)] {
+  let out : Array[(K, V, Durability)] = []
+  for _, pair in self.by_idx {
+    let (key, slot) = pair
+    if slot.value is Some(v) {
+      out.push((key, v, slot.durability))
+    }
+  }
+  out
+}
+
+///|
+/// Atomically restores `(key, value, durability)` entries inside a single
+/// `Runtime::batch`, returning the number of entries that changed.
+pub fn[K : Eq + Hash, V : Eq] Input::restore_entries(
+  self : Input[K, V],
+  entries : Array[(K, V, Durability)],
+) -> Int32 raise CambiumError {
+  let mut changed : Int32 = 0
+  let _ = self.rt.batch(
+    () => {
+      for entry in entries {
+        let (k, v, dur) = entry
+        if self.set(k, v, durability=dur) {
+          changed += 1
+        }
+      }
+    },
+  )
+  changed
+}

@@ -1,0 +1,237 @@
+///|
+fn interned_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    "cambium::interned",
+    keys=[
+      @schema.AttrKeySpec::new(
+        "handle",
+        Str,
+        doc="Custom name for the generated handle struct (defaults to `<Name>Id`).",
+      ),
+      @schema.AttrKeySpec::new(
+        "pkg",
+        Str,
+        doc="Custom import alias for `graft-contrib/cambium` (defaults to `cambium`).",
+      ),
+    ],
+  )
+}
+
+///|
+fn validate_interned_methods(
+  name : String,
+  handle_name : String,
+  fields : Array[@elab.FieldView],
+  span : @elab.Span,
+) -> Unit raise @elab.ElabFail {
+  let claimed : Map[String, String] = Map([])
+  for m in ["raw", "data", "try_data"] {
+    claimed[m] = "lifecycle method"
+  }
+  for f in fields {
+    match claimed.get(f.name) {
+      Some(prev) =>
+        raise fail_plugin(
+          "cambium::interned on '\{name}': field getter '\{handle_name}::\{f.name}' collides with \{prev}",
+          span~,
+        )
+      None => claimed[f.name] = "field '\{f.name}'"
+    }
+  }
+}
+
+///|
+fn emit_interned_struct(
+  name : String,
+  handle_name : String,
+  is_pub : Bool,
+  explicit_pkg : String?,
+  slot_key : String,
+  fields : Array[@elab.FieldView],
+) -> @elab.Quote {
+  let name_id = raw_id(name)
+  let handle_id = raw_id(handle_name)
+  let err_ty = raw_id("CambiumInternErr_\{name}")
+  let slot_fn = raw_id("__cambium_intern_slot_\{name}")
+  let vis = vis_q(is_pub)
+  let hvis = handle_vis_q(is_pub)
+  let intern_id_ty = cambium_sym(explicit_pkg, "InternId")
+  let interner_ty = cambium_sym(explicit_pkg, "Interner")
+  let rt_ty = cambium_sym(explicit_pkg, "Runtime")
+  let slot_key_lit = @elab.Lit::str(slot_key)
+  let mismatch_lit = @elab.Lit::str(
+    "cambium::interned slot mismatch for '\{name}'",
+  )
+  let new_params : Array[@elab.Quote] = []
+  let field_ids : Array[@elab.Ident] = []
+  for f in fields {
+    let fid = raw_id(f.name)
+    let fty = f.ty
+    new_params.push(@graft.quote! { $fid~ : $fty, })
+    field_ids.push(fid)
+  }
+  let sink = ItemSink::new(is_pub)
+
+  sink.push(
+    @graft.quote! {
+      #derive(Compare, Eq, Hash, Debug)
+      $(hvis)struct $handle_id {
+        raw : $intern_id_ty
+      }
+    },
+    doc="Compact interned handle for `\{name}`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $handle_id::raw(self : $handle_id) -> $intern_id_ty {
+        self.raw
+      }
+    },
+    doc="Returns the underlying `InternId` of this `\{name}`.",
+  )
+  sink.push(
+    @graft.quote! {
+      priv suberror $err_ty {
+        $err_ty($interner_ty[$name_id])
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      fn $slot_fn(__cambium_rt : $rt_ty) -> $interner_ty[$name_id] {
+        match __cambium_rt.get_or_init_slot($slot_key_lit, () => {
+          $err_ty(__cambium_rt.new_interner())
+        }) {
+          $err_ty(__cambium_s) => __cambium_s
+          _ => abort($mismatch_lit)
+        }
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::intern(
+        self : $name_id,
+      ) using (__cambium_rt : $rt_ty) -> $handle_id {
+        { raw: $slot_fn(__cambium_rt).intern(self) }
+      }
+    },
+    doc="Interns a `\{name}` value in ambient `Runtime`, returning its stable `\{handle_name}`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::new(
+        $*(new_params, "\n  ")
+      ) using (__cambium_rt : $rt_ty) -> $handle_id {
+        let __cambium_val : $name_id = { $*(field_ids, ", ") }
+        { raw: $slot_fn(__cambium_rt).intern(__cambium_val) }
+      }
+    },
+    doc="Constructs and interns a `\{name}` in ambient `Runtime`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::count() using (__cambium_rt : $rt_ty) -> Int32 {
+        $slot_fn(__cambium_rt).length()
+      }
+    },
+    doc="Returns the number of distinct interned `\{name}` values in ambient `Runtime`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $handle_id::data(
+        self : $handle_id,
+      ) using (__cambium_rt : $rt_ty) -> $name_id {
+        $slot_fn(__cambium_rt).lookup(self.raw)
+      }
+    },
+    doc="Looks up the full `\{name}` payload for `self` in ambient `Runtime`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $handle_id::try_data(
+        self : $handle_id,
+      ) using (__cambium_rt : $rt_ty) -> $name_id? {
+        $slot_fn(__cambium_rt).try_lookup(self.raw)
+      }
+    },
+    doc="Safely looks up the `\{name}` payload for `self` in ambient `Runtime`.",
+  )
+  for f in fields {
+    let fid = raw_id(f.name)
+    let fty = f.ty
+    sink.push(
+      @graft.quote! {
+        $(vis)fn $handle_id::$fid(
+          self : $handle_id,
+        ) using (__cambium_rt : $rt_ty) -> $fty {
+          $slot_fn(__cambium_rt).lookup(self.raw).$fid
+        }
+      },
+      doc="Reads field `\{f.name}` of this interned `\{name}`.",
+    )
+  }
+
+  sink.finish()
+}
+
+///|
+/// Attribute elaborator `#@cambium.interned(...)` for decentralized interned
+/// structs backed by a lazy per-`Runtime` `Interner`.
+#graft.decl_elab("interned")
+pub fn elab_interned(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (sv, args, span) = match site {
+    Attr(target=Struct(sv), args~, span~, ..) => (sv, args, span)
+    Attr(span~, ..) =>
+      raise fail_plugin("cambium::interned only applies to structs", span~)
+    _ => raise fail_plugin("cambium::interned only applies to structs")
+  }
+  if !sv.type_params.is_empty() {
+    raise fail_plugin(
+      "cambium::interned struct '\{sv.name}' must be non-generic (found \{sv.type_params.length()} type parameter(s))",
+      span~,
+    )
+  }
+  if sv.fields.is_empty() {
+    raise fail_plugin(
+      "cambium::interned struct '\{sv.name}' must declare at least one field",
+      span~,
+    )
+  }
+  let parsed = interned_schema().parse(args, fields=sv.fields)
+  let handle_name = match parsed.get_str("handle") {
+    Some(h) if !h.trim().is_empty() => h.trim().to_owned()
+    _ => "\{sv.name}Id"
+  }
+  if handle_name == sv.name {
+    raise fail_plugin(
+      "cambium::interned on '\{sv.name}': handle name '\{handle_name}' collides with the struct name",
+      span~,
+    )
+  }
+  validate_interned_methods(sv.name, handle_name, sv.fields, span)
+  let pkg_name = ctx.query().pkg_name()
+  let explicit_pkg = normalize_explicit_pkg(parsed.get_str("pkg"))
+  let slot_key = make_slot_key(pkg_name, sv.name, "interned")
+  let quote = emit_interned_struct(
+    sv.name,
+    handle_name,
+    sv.vis.is_pub(),
+    explicit_pkg,
+    slot_key,
+    sv.fields,
+  )
+  parsed.record_ide(ctx, target=Struct(sv))
+  let detail = "interned(\{sv.name} -> \{handle_name}, \{sv.fields.length()} field(s))"
+  @elab.DeclOut::items(quote, detail~)
+}
+
+///|
+/// Cursor-time LSP completions, hovers, and semantic tokens for `#@cambium.interned(...)`.
+#graft.ide_elab("interned")
+pub fn ide_interned(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  interned_schema().ide(ctx, site)
+}

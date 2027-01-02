@@ -1,0 +1,422 @@
+///|
+#@cambium.input(high="path")
+#derive(Eq, Debug)
+priv struct SourceDoc {
+  path : String
+  text : String
+}
+
+///|
+#@cambium.tracked(id="path")
+priv struct ParsedDoc {
+  path : String
+  title : String
+  body : String
+}
+
+///|
+#@cambium.tracked
+priv struct DocChunk {
+  heading : String
+  words : Int32
+}
+
+///|
+#@cambium.interned
+#derive(Eq, Hash)
+priv struct InternedSym {
+  ns : String
+  name : String
+}
+
+///|
+#@cambium.accumulator
+#derive(Eq, Debug)
+priv struct LintDiag {
+  path : String
+  msg : String
+}
+
+///|
+#@cambium.accumulator
+#derive(Eq, Debug)
+priv enum LintCode {
+  EmptyBody
+  BadToken(String)
+}
+
+///|
+let title_banner_runs : Ref[Int32] = { val: 0, }
+
+///|
+let body_len_runs : Ref[Int32] = { val: 0, }
+
+///|
+let path_only_runs : Ref[Int32] = { val: 0, }
+
+///|
+let chunk_word_runs : Ref[Int32] = { val: 0, }
+
+///|
+let no_cutoff_downstream_runs : Ref[Int32] = { val: 0, }
+
+///|
+#@cambium.tracked(lru=32)
+fn parse_doc(doc : SourceDocId) using (
+  rt : @cambium.Runtime,
+) -> ParsedDocId raise @cambium.CambiumError {
+  let path = doc.path()
+  let raw = doc.text()
+  let (title, body) = match raw.find("|") {
+    Some(idx) =>
+      (
+        raw.clamped_view(start=0, end=idx).to_owned(),
+        raw.clamped_view(start=idx + 1, end=raw.length()).to_owned(),
+      )
+    None => (raw, "")
+  }
+  if body.is_empty() {
+    LintDiag::{ path, msg: "empty body", }.push()
+    LintCode::push(EmptyBody)
+  }
+  if body.contains("BAD") {
+    LintDiag::{ path, msg: "bad token", }.push()
+    LintCode::push(BadToken("BAD"))
+  }
+  let _ = InternedSym::new(ns="doc", name=title)
+  ParsedDoc::new(path~, title~, body~)
+}
+
+///|
+#@cambium.tracked
+fn doc_title_banner(doc : SourceDocId) using (
+  rt : @cambium.Runtime,
+) -> String raise @cambium.CambiumError {
+  title_banner_runs.val += 1
+  let parsed = parse_doc(doc)
+  "# " + parsed.title()
+}
+
+///|
+#@cambium.tracked
+fn doc_body_len(doc : SourceDocId) using (
+  rt : @cambium.Runtime,
+) -> Int32 raise @cambium.CambiumError {
+  body_len_runs.val += 1
+  let parsed = parse_doc(doc)
+  parsed.body().length()
+}
+
+///|
+#@cambium.tracked
+fn doc_path_upper(doc : SourceDocId) using (
+  rt : @cambium.Runtime,
+) -> String raise @cambium.CambiumError {
+  path_only_runs.val += 1
+  doc.path().to_upper()
+}
+
+///|
+#@cambium.tracked
+fn extract_chunks(doc : SourceDocId) using (
+  rt : @cambium.Runtime,
+) -> Array[DocChunkId] raise @cambium.CambiumError {
+  let body = parse_doc(doc).body()
+  let chunks : Array[DocChunkId] = []
+  if !body.is_empty() {
+    for part in body.split(";") {
+      let s = part.to_owned().trim().to_owned()
+      if !s.is_empty() {
+        let (heading, words) = match s.find(":") {
+          Some(colon) => {
+            let h = s.clamped_view(start=0, end=colon).to_owned()
+            let rest = s.clamped_view(
+              start=colon + 1,
+              end=s.length(),
+            ).to_owned()
+            (h, rest.length())
+          }
+          None => (s, s.length())
+        }
+        chunks.push(DocChunk::new(heading~, words~))
+      }
+    }
+  }
+  chunks
+}
+
+///|
+#@cambium.tracked
+fn chunk_words(chunk : DocChunkId) using (
+  rt : @cambium.Runtime,
+) -> Int32 raise @cambium.CambiumError {
+  chunk_word_runs.val += 1
+  chunk.words()
+}
+
+///|
+#@cambium.tracked
+fn doc_count() using (
+  rt : @cambium.Runtime,
+) -> Int32 raise @cambium.CambiumError {
+  SourceDoc::ids().length()
+}
+
+///|
+#@cambium.tracked
+fn scaled_body(doc : SourceDocId, factor : Int32) using (
+  rt : @cambium.Runtime,
+) -> Int32 raise @cambium.CambiumError {
+  doc_body_len(doc) * factor
+}
+
+///|
+#@cambium.tracked(no_cutoff=true)
+fn trimmed_len(doc : SourceDocId) using (
+  rt : @cambium.Runtime,
+) -> Int32 raise @cambium.CambiumError {
+  doc.text().trim().to_owned().length()
+}
+
+///|
+#@cambium.tracked
+fn double_trimmed_len(doc : SourceDocId) using (
+  rt : @cambium.Runtime,
+) -> Int32 raise @cambium.CambiumError {
+  no_cutoff_downstream_runs.val += 1
+  trimmed_len(doc) * 2
+}
+
+///|
+fn reach_seed(_k : Int32) -> Int32 {
+  0
+}
+
+///|
+#@cambium.tracked(fixpoint="reach_seed", max_iterations=16)
+fn reach_depth(limit : Int32) using (
+  rt : @cambium.Runtime,
+) -> Int32 raise @cambium.CambiumError {
+  let prev = reach_depth(limit)
+  if prev < limit { prev + 1 } else { limit }
+}
+
+///|
+fn recover_cycle(k : String, chain : Array[String]) -> String {
+  "recovered(\{k}, len=\{chain.length()})"
+}
+
+///|
+#@cambium.tracked(recover="recover_cycle")
+fn self_cycle(k : String) using (
+  rt : @cambium.Runtime,
+) -> String raise @cambium.CambiumError {
+  self_cycle(k)
+}
+
+///|
+test "decentralized macros: per-field tracked early cutoff, durability skip, chunks, interned, and accumulators" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  title_banner_runs.val = 0
+  body_len_runs.val = 0
+  path_only_runs.val = 0
+  chunk_word_runs.val = 0
+
+  let doc = SourceDoc::new(path="intro.typ", text="Welcome|s1:hello;s2:world")
+  assert_true(doc.is_live())
+  assert_eq(doc_count(), 1)
+  assert_eq(doc_path_upper(doc), "INTRO.TYP")
+  assert_eq(doc_title_banner(doc), "# Welcome")
+  assert_eq(doc_body_len(doc), 17)
+  assert_eq(scaled_body(doc, 3), 51)
+  assert_eq(title_banner_runs.val, 1)
+  assert_eq(body_len_runs.val, 1)
+  assert_eq(path_only_runs.val, 1)
+
+  let chunks = extract_chunks(doc)
+  assert_eq(chunks.length(), 2)
+  assert_eq(chunk_words(chunks[0]), 5)
+  assert_eq(chunk_words(chunks[1]), 5)
+  assert_eq(chunk_word_runs.val, 2)
+
+  // Editing only chunk 1 body leaves title, path, and chunk 0 completely unaffected.
+  let skips_before = rt.stats().durability_skips
+  let _ = doc.set_text("Welcome|s1:hello;s2:updated_chunk")
+  assert_eq(doc_path_upper(doc), "INTRO.TYP")
+  assert_true(rt.stats().durability_skips > skips_before)
+  assert_eq(path_only_runs.val, 1)
+
+  assert_eq(doc_title_banner(doc), "# Welcome")
+  assert_eq(title_banner_runs.val, 1)
+
+  assert_eq(doc_body_len(doc), 25)
+  assert_eq(body_len_runs.val, 2)
+  assert_eq(scaled_body(doc, 3), 75)
+
+  let chunks2 = extract_chunks(doc)
+  assert_eq(chunks2.length(), 2)
+  assert_eq(chunks2[0], chunks[0])
+  assert_eq(chunks2[1], chunks[1])
+  assert_eq(chunk_words(chunks2[0]), 5)
+  assert_eq(chunk_word_runs.val, 2)
+  assert_eq(chunk_words(chunks2[1]), 13)
+  assert_eq(chunk_word_runs.val, 3)
+
+  // Dropping chunk 1 tombstones it while keeping chunk 0 live.
+  let _ = doc.set_text("Welcome|s1:hello")
+  let chunks3 = extract_chunks(doc)
+  assert_eq(chunks3.length(), 1)
+  assert_true(chunks3[0].is_live())
+  assert_false(chunks2[1].is_live())
+  assert_eq(chunks2[1].try_words(), None)
+
+  // Interned struct deduplication and field accessors.
+  let s1 = InternedSym::new(ns="doc", name="Welcome")
+  let s2 = InternedSym::{ ns: "doc", name: "Welcome", }.intern()
+  assert_eq(s1, s2)
+  assert_eq(s1.ns(), "doc")
+  assert_eq(s1.name(), "Welcome")
+  assert_eq(InternedSym::count(), 1)
+
+  // Transitive accumulators for both struct and enum types.
+  let _ = doc.set_text("Welcome|has BAD token")
+  assert_eq(doc_body_len(doc), 13)
+  assert_eq(
+    LintDiag::accumulated(doc_body_len_memo(), doc),
+    [{ path: "intro.typ", msg: "bad token", }],
+  )
+  assert_eq(
+    LintCode::accumulated(doc_body_len_memo(), doc),
+    [LintCode::BadToken("BAD")],
+  )
+
+  let _ = doc.set_text("Welcome|clean")
+  assert_eq(LintDiag::accumulated(doc_body_len_memo(), doc), [])
+  assert_eq(LintCode::accumulated(doc_body_len_memo(), doc), [])
+
+  // Peek, explain, evict, snapshot, and remove.
+  assert_eq(peek_doc_title_banner(doc), Some("# Welcome"))
+  let rep = explain_doc_title_banner(doc)
+  assert_true(rep.initialized)
+  assert_false(rep.stale)
+  assert_true(evict_doc_title_banner(doc))
+  assert_eq(peek_doc_title_banner(doc), None)
+  assert_eq(doc.snapshot(), Some({ path: "intro.typ", text: "Welcome|clean", }))
+  assert_true(doc.remove())
+  assert_false(doc.is_live())
+  assert_eq(doc.snapshot(), None)
+  assert_eq(doc_count(), 0)
+  assert_eq(rt.audit_invariants(), [])
+}
+
+///|
+test "decentralized macros: no_cutoff, fixpoint cycles, cycle recovery, and zero-global-state isolation" {
+  let rt_a = @cambium.Runtime::new()
+  let rt_b = @cambium.Runtime::new()
+  no_cutoff_downstream_runs.val = 0
+
+  {
+    given _rt : @cambium.Runtime = rt_a
+    let doc = SourceDoc::new(path="a.typ", text="  hi  ")
+    assert_eq(double_trimmed_len(doc), 4)
+    assert_eq(no_cutoff_downstream_runs.val, 1)
+
+    // Equal trimmed length still propagates because `trimmed_len` has `no_cutoff=true`.
+    let _ = doc.set_text("hi")
+    assert_eq(double_trimmed_len(doc), 4)
+    assert_eq(no_cutoff_downstream_runs.val, 2)
+
+    assert_eq(reach_depth(5), 5)
+    assert_eq(self_cycle("x"), "recovered(x, len=2)")
+    assert_true(rt_a.slot_count() > 0)
+    assert_eq(rt_a.audit_invariants(), [])
+  }
+
+  // Independent Runtime `rt_b` starts completely clean with zero leakage from `rt_a`.
+  {
+    given _rt : @cambium.Runtime = rt_b
+    assert_eq(rt_b.slot_count(), 0)
+    assert_eq(doc_count(), 0)
+    let doc_b = SourceDoc::new(path="b.typ", text="B|ok")
+    assert_eq(doc_count(), 1)
+    assert_eq(doc_title_banner(doc_b), "# B")
+    assert_eq(InternedSym::count(), 1)
+
+    // Clearing caches drops memos while preserving base inputs and interned handles.
+    let runs_before = title_banner_runs.val
+    rt_b.clear_caches()
+    assert_eq(doc_b.path(), "b.typ")
+    assert_eq(InternedSym::count(), 1)
+    assert_eq(doc_title_banner(doc_b), "# B")
+    assert_eq(title_banner_runs.val, runs_before + 1)
+
+    // Cancellation inside a tracked query rolls back entity writes cleanly.
+    let tok = @cambium.CancelToken::new()
+    tok.cancel()
+    let cancelled = try {
+      rt_b.with_cancel_token(
+        tok,
+        () => {
+          let _ = doc_b.set_text("B|will_cancel")
+          let _ = parse_doc(doc_b)
+          false
+        },
+      )
+    } catch {
+      @cambium.CambiumError::Cancelled => true
+      _ => false
+    }
+    assert_true(cancelled)
+    assert_eq(rt_b.audit_invariants(), [])
+  }
+}
+
+///|
+#@cambium.enum_key
+priv enum StageKey {
+  Lex
+  Parse(String)
+  Check(Int32)
+}
+
+///|
+#@cambium.input(key="path", high="defaults")
+priv struct KeyedFiles {
+  path : String
+  content : String
+  defaults : String
+}
+
+///|
+#@cambium.tracked
+fn keyed_len(path : String) using (
+  rt : @cambium.Runtime,
+) -> Int32 raise @cambium.CambiumError {
+  KeyedFiles::content_or(path, "").length() +
+    KeyedFiles::defaults_or(path, "").length()
+}
+
+///|
+test "keyed input macro and enum_key macro dogfood" {
+  let rt = @cambium.Runtime::new()
+  given _rt : @cambium.Runtime = rt
+  let _ = KeyedFiles::set_defaults("a.kdl", "abc")
+  let _ = KeyedFiles::set_content("a.kdl", "hello")
+  assert_eq(keyed_len("a.kdl"), 8)
+  assert_eq(KeyedFiles::content_keys(), ["a.kdl"])
+  assert_true(KeyedFiles::remove_content("a.kdl"))
+  assert_eq(keyed_len("a.kdl"), 3)
+  assert_eq(rt.audit_invariants(), [])
+
+  let lex = StageKey::Lex
+  let parse = StageKey::Parse("main.gmbt")
+  let check = StageKey::Check(2)
+  assert_eq(lex.key_tag(), 0)
+  assert_eq(parse.key_tag(), 1)
+  assert_eq(check.key_tag(), 2)
+  assert_eq(parse.key_variant_name(), "Parse")
+  assert_eq(check.key_digest(), "StageKey::Check")
+  assert_true(parse is Parse("main.gmbt"))
+  assert_true(check is Check(2))
+}

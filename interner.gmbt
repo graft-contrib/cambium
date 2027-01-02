@@ -1,0 +1,99 @@
+///|
+const InternId = @cambium_gen.table_handle! {
+  doc = "Compact stable identifier returned by `Interner::intern`.";
+  raw_doc = "Returns the raw zero-based index assigned by the interner.";
+}
+
+///|
+/// Deduplicating table mapping equal values `V` to compact `InternId` keys.
+struct Interner[V] {
+  table_id : Int32
+  to_id : Map[V, InternId]
+  values : Array[V]
+}
+
+///|
+/// Creates a new `Interner` attached to this `Runtime`.
+pub fn[V : Eq + Hash] Runtime::new_interner(self : Runtime) -> Interner[V] {
+  let table_id = self.register_table(noop_table_ops())
+  let tbl : Interner[V] = { table_id, to_id: Map([]), values: [], }
+  self.set_table_ops(
+    table_id,
+    noop_table_ops_with_audit(
+      () => {
+        let issues : Array[String] = []
+        if tbl.to_id.length() != tbl.values.length() {
+          issues.push(
+            "interner#\{table_id} to_id (\{tbl.to_id.length()}) != values (\{tbl.values.length()})",
+          )
+        }
+        issues
+      },
+    ),
+  )
+  tbl
+}
+
+///|
+/// Interns `value`, returning the existing `InternId` if an equal value was
+/// previously interned.
+pub fn[V : Eq + Hash] Interner::intern(
+  self : Interner[V],
+  value : V,
+) -> InternId {
+  match self.to_id.get(value) {
+    Some(id) => id
+    None => {
+      let id = InternId::new(self.table_id, self.values.length())
+      self.values.push(value)
+      self.to_id[value] = id
+      id
+    }
+  }
+}
+
+///|
+/// Looks up the value associated with `id`, returning `None` if `id` belongs to
+/// another interner or is out of bounds.
+pub fn[V] Interner::try_lookup(self : Interner[V], id : InternId) -> V? {
+  if !id.belongs_to(self.table_id) ||
+    id.raw < 0 ||
+    id.raw >= self.values.length() {
+    None
+  } else {
+    Some(self.values[id.raw])
+  }
+}
+
+///|
+/// Looks up the value associated with `id`.
+pub fn[V] Interner::lookup(self : Interner[V], id : InternId) -> V {
+  guard id.belongs_to(self.table_id) else {
+    abort("InternId belongs to a different Interner")
+  }
+  self.values[id.raw]
+}
+
+///|
+/// Looks up the `InternId` for `value` without inserting it if absent.
+pub fn[V : Eq + Hash] Interner::get(
+  self : Interner[V],
+  value : V,
+) -> InternId? {
+  self.to_id.get(value)
+}
+
+///|
+/// Returns `true` if an equal value has already been interned.
+pub fn[V : Eq + Hash] Interner::contains(
+  self : Interner[V],
+  value : V,
+) -> Bool {
+  self.to_id.contains(value)
+}
+
+///|
+/// Returns the number of distinct interned values.
+pub fn[V] Interner::length(self : Interner[V]) -> Int32 {
+  self.values.length()
+}

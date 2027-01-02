@@ -1,0 +1,551 @@
+///|
+const EntityId = @cambium_gen.table_handle! {
+  doc = "Stable compact handle identifying a tracked entity inside an `EntityTable`.";
+  raw_doc = "Returns the raw zero-based entity index within its `EntityTable`.";
+}
+
+///|
+priv struct EntitySlot[K, V] {
+  slot_idx : Int32
+  creator_key : UInt64
+  key : K
+  mut value : V?
+  mut changed_at : Int64
+  mut last_accessed_at : Int64
+  mut durability : Durability
+}
+
+///|
+priv struct EntityUndo[K, V] {
+  slot : EntitySlot[K, V]
+  prev_value : V?
+  prev_changed_at : Int64
+  prev_durability : Durability
+  was_new : Bool
+}
+
+///|
+/// Tracked entity table with **immediate same-query
+/// visibility**, **undo-logged transactional rollback**, and **0-entity
+/// creator tombstoning**.
+///
+/// Entities created inside a query receive stable `EntityId`s keyed by
+/// `(creator_query_slot, key)`. Calling `create` writes immediately with an
+/// undo entry so reads inside the same query (or child queries) observe fresh
+/// values right away. Errors, cancellation, or unconverged fixpoint iterations
+/// replay the undo log in reverse order. When the creator commits, any
+/// previously emitted entity not re-emitted (even if 0 entities were created)
+/// is tombstoned.
+struct EntityTable[K, V] {
+  rt : Runtime
+  table_id : Int32
+  name : String
+  durability : Durability
+  by_creator_key : Map[(UInt64, K), EntitySlot[K, V]]
+  by_idx : Map[Int32, EntitySlot[K, V]]
+  by_creator : Map[UInt64, Array[EntitySlot[K, V]]]
+  staged_touched : Map[UInt64, Map[Int32, Bool]]
+  staged_undo : Map[UInt64, Array[EntityUndo[K, V]]]
+  mut next_slot : Int32
+}
+
+///|
+/// Creates a new `EntityTable` attached to this `Runtime`.
+pub fn[K : Eq + Hash, V] Runtime::new_entity_table(
+  self : Runtime,
+  name~ : String = "entity",
+  durability~ : Durability = Durability::Low,
+) -> EntityTable[K, V] {
+  let table_id = self.register_table(noop_table_ops())
+  let tbl : EntityTable[K, V] = {
+    rt: self,
+    table_id,
+    name,
+    durability,
+    by_creator_key: Map([]),
+    by_idx: Map([]),
+    by_creator: Map([]),
+    staged_touched: Map([]),
+    staged_undo: Map([]),
+    next_slot: 0,
+  }
+  self.add_evict_listener(
+    dep_id => {
+      let ck = dep_id.key()
+      match tbl.by_creator.get(ck) {
+        Some(list) => {
+          let mut has_live = false
+          for slot in list {
+            if slot.value is Some(_) {
+              has_live = true
+              break
+            }
+          }
+          if has_live {
+            let rev = self.bump_for_eviction()
+            for slot in list {
+              if slot.value is Some(_) {
+                slot.value = None
+                slot.changed_at = rev
+              }
+            }
+          }
+        }
+        None => ()
+      }
+    },
+  )
+  self.set_table_ops(
+    table_id,
+    {
+      verify: idx => {
+        match tbl.by_idx.get(idx) {
+          Some(slot) => {
+            slot.last_accessed_at = self.revision
+            slot.changed_at
+          }
+          None => self.revision
+        }
+      },
+      durability: idx => {
+        match tbl.by_idx.get(idx) {
+          Some(slot) => slot.durability
+          None => Durability::Low
+        }
+      },
+      walk_deps: (_idx, _visit, _seen) => (),
+      label: idx => "\{tbl.name}#\{idx}",
+      changed_at: idx => {
+        match tbl.by_idx.get(idx) {
+          Some(slot) => slot.changed_at
+          None => self.revision
+        }
+      },
+      deps_changed_at: _ => 1L,
+      invalidate_verified_at: _ => (),
+      exists: idx => tbl.by_idx.contains(idx),
+      mark_live: (_cutoff, _live) => (),
+      sweep: (cutoff, live) => {
+        let dead : Array[EntitySlot[K, V]] = []
+        for _, slot in tbl.by_idx {
+          let dk = DepId::{
+            table_id: tbl.table_id,
+            slot_idx: slot.slot_idx,
+          }.key()
+          if slot.value is None &&
+            !live.contains(dk) &&
+            slot.changed_at < cutoff &&
+            slot.last_accessed_at < cutoff {
+            dead.push(slot)
+          }
+        }
+        for slot in dead {
+          tbl.remove_slot(slot)
+        }
+        #(memos = 0, inputs = 0, entities = dead.length())
+      },
+      clear_cache: () => {
+        let rev = self.revision
+        let dead : Array[EntitySlot[K, V]] = []
+        for _, slot in tbl.by_idx {
+          if slot.creator_key != 0xFFFF_FFFF_FFFF_FFFFUL {
+            if slot.value is Some(_) {
+              slot.value = None
+              slot.changed_at = rev
+            }
+            dead.push(slot)
+          }
+        }
+        for slot in dead {
+          tbl.remove_slot(slot)
+        }
+      },
+      audit: () => {
+        let issues : Array[String] = []
+        if !tbl.staged_touched.is_empty() {
+          issues.push(
+            "entity '\{tbl.name}' staged_touched non-empty outside query",
+          )
+        }
+        if !tbl.staged_undo.is_empty() {
+          issues.push(
+            "entity '\{tbl.name}' staged_undo non-empty outside query",
+          )
+        }
+        if tbl.by_creator_key.length() != tbl.by_idx.length() {
+          issues.push("entity '\{tbl.name}' by_creator_key != by_idx")
+        }
+        let mut by_creator_total : Int32 = 0
+        for _, list in tbl.by_creator {
+          by_creator_total += list.length()
+        }
+        if by_creator_total != tbl.by_idx.length() {
+          issues.push(
+            "entity '\{tbl.name}' by_creator total (\{by_creator_total}) != by_idx (\{tbl.by_idx.length()})",
+          )
+        }
+        issues
+      },
+      collect_dot: out => {
+        let esc_name = dot_escape(tbl.name)
+        for idx, slot in tbl.by_idx {
+          let style_str = if slot.value is None { ", style=dotted" } else { "" }
+          let node = DepId::{
+            table_id: tbl.table_id,
+            slot_idx: idx,
+          }.dot_node()
+          out.write_string(
+            "  \"\{node}\" [shape=hexagon\{style_str}, label=\"\{esc_name}#\{idx}\\nR\{slot.changed_at} \{slot.durability}\"];\n",
+          )
+        }
+      },
+      collect_snapshot: out => {
+        for idx, slot in tbl.by_idx {
+          out.push(
+            {
+              kind: SnapshotNodeKind::Entity,
+              table: tbl.name,
+              label: "\{tbl.name}#\{idx}",
+              changed_at: Revision::from_raw(slot.changed_at),
+              verified_at: Revision::from_raw(slot.changed_at),
+              durability: slot.durability,
+              live: slot.value is Some(_),
+              deps: [],
+            },
+          )
+        }
+      },
+    },
+  )
+  tbl
+}
+
+///|
+fn[K : Eq + Hash, V] EntityTable::remove_slot(
+  self : EntityTable[K, V],
+  slot : EntitySlot[K, V],
+) -> Unit {
+  self.by_idx.remove(slot.slot_idx)
+  self.by_creator_key.remove((slot.creator_key, slot.key))
+  match self.by_creator.get(slot.creator_key) {
+    Some(list) => {
+      let kept : Array[EntitySlot[K, V]] = []
+      for item in list {
+        if item.slot_idx != slot.slot_idx {
+          kept.push(item)
+        }
+      }
+      if kept.is_empty() {
+        self.by_creator.remove(slot.creator_key)
+      } else {
+        self.by_creator[slot.creator_key] = kept
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+fn[K : Eq + Hash, V] EntityTable::ensure_slot_with_flag(
+  self : EntityTable[K, V],
+  creator_key : UInt64,
+  key : K,
+) -> #(slot : EntitySlot[K, V], was_new : Bool) {
+  given _rt : Runtime = self.rt
+  let ck = (creator_key, key)
+  match self.by_creator_key.get(ck) {
+    Some(slot) => #(slot~, was_new = false)
+    None => {
+      let slot_idx = self.next_slot
+      self.next_slot += 1
+      let rev = rt_revision()
+      let slot : EntitySlot[K, V] = {
+        slot_idx,
+        creator_key,
+        key,
+        value: None,
+        changed_at: rev,
+        last_accessed_at: rev,
+        durability: self.durability,
+      }
+      self.by_creator_key[ck] = slot
+      self.by_idx[slot_idx] = slot
+      match self.by_creator.get(creator_key) {
+        Some(list) => list.push(slot)
+        None => {
+          self.by_creator[creator_key] = [slot]
+        }
+      }
+      #(slot~, was_new = true)
+    }
+  }
+}
+
+///|
+fn[K : Eq + Hash, V] EntityTable::make_frame_hooks(
+  self : EntityTable[K, V],
+  creator_key : UInt64,
+) -> ((Durability) -> Unit, () -> Unit) {
+  let commit = (creator_durability : Durability) => {
+    given _rt : Runtime = self.rt
+    let rev = rt_revision()
+    let touched = self.staged_touched.get(creator_key)
+    self.staged_touched.remove(creator_key)
+    self.staged_undo.remove(creator_key)
+    let effective_dur = self.durability.min(creator_durability)
+    match self.by_creator.get(creator_key) {
+      Some(list) => {
+        for slot in list {
+          let was_touched = match touched {
+            Some(m) => m.contains(slot.slot_idx)
+            None => false
+          }
+          if was_touched {
+            slot.durability = effective_dur
+          } else if slot.value is Some(_) {
+            slot.value = None
+            slot.changed_at = rev
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  let rollback = () => {
+    given _rt : Runtime = self.rt
+    self.staged_touched.remove(creator_key)
+    match self.staged_undo.get(creator_key) {
+      None => ()
+      Some(undos) => {
+        self.staged_undo.remove(creator_key)
+        // Outside a fixpoint cycle, a child memo may have already committed a
+        // value observed from our immediately-visible write at `rev`. Bump
+        // revision and stamp rolled-back existing slots at `next_rev` so
+        // downstream memos never cache rolled-back phantom values.
+        let need_bump = !rt_in_cycle() && !undos.is_empty()
+        let next_rev = if need_bump { self.rt.bump_for_eviction() } else { 0L }
+        let mut i = undos.length() - 1
+        while i >= 0 {
+          let u = undos[i]
+          if u.was_new {
+            self.remove_slot(u.slot)
+          } else {
+            u.slot.value = u.prev_value
+            u.slot.changed_at = if need_bump {
+              next_rev
+            } else {
+              u.prev_changed_at
+            }
+            u.slot.durability = u.prev_durability
+          }
+          i -= 1
+        }
+      }
+    }
+  }
+  (commit, rollback)
+}
+
+///|
+/// Creates or updates a tracked entity keyed by `(active_query, key)`.
+///
+/// Updates are **immediately visible** to subsequent `get(id)` calls in the
+/// same query or child queries, and protected by a reverse-order undo log so
+/// errors, cancellation, or fixpoint restarts leave zero partial state.
+/// Re-executing the creator reuses the same `EntityId` and preserves
+/// `changed_at` when `value` is unchanged. Un-emitted entities (including when
+/// a creator emits 0 entities) are tombstoned on commit.
+pub fn[K : Eq + Hash, V : Eq] EntityTable::create(
+  self : EntityTable[K, V],
+  key : K,
+  value : V,
+) -> EntityId raise CambiumError {
+  given _rt : Runtime = self.rt
+  match rt_top_executing_frame() {
+    Some(frame) => {
+      let ck = frame.id.key()
+      let ensured : #(
+        slot : EntitySlot[K, V],
+        was_new : Bool,
+      ) = self.ensure_slot_with_flag(ck, key)
+      let #(slot~, was_new~) = ensured
+      let prev_value = slot.value
+      let prev_changed_at = slot.changed_at
+      let prev_durability = slot.durability
+      let undo_entry : EntityUndo[K, V] = {
+        slot,
+        prev_value,
+        prev_changed_at,
+        prev_durability,
+        was_new,
+      }
+      match self.staged_undo.get(ck) {
+        Some(arr) => arr.push(undo_entry)
+        None => {
+          self.staged_undo[ck] = [undo_entry]
+        }
+      }
+      match self.staged_touched.get(ck) {
+        Some(m) => {
+          m[slot.slot_idx] = true
+        }
+        None => {
+          let m : Map[Int32, Bool] = Map([])
+          m[slot.slot_idx] = true
+          self.staged_touched[ck] = m
+        }
+      }
+      let unchanged = match prev_value {
+        Some(old) => old == value
+        None => false
+      }
+      let rev = rt_revision()
+      if !unchanged {
+        slot.value = Some(value)
+        slot.changed_at = rev
+      }
+      slot.durability = self.durability.min(frame.durability)
+      slot.last_accessed_at = rev
+      if !frame_has_entity_hook(frame, self.table_id) {
+        frame_set_entity_hook(frame, self.table_id, self.make_frame_hooks(ck))
+        let slot_id = frame.id
+        self.rt.register_entity_reset_hook(
+          slot_id,
+          self.table_id,
+          () => { self.make_frame_hooks(ck) },
+        )
+      }
+      EntityId::new(self.table_id, slot.slot_idx)
+    }
+    None => {
+      rt_guard_outside_query(self.name)
+      let root_creator = 0xFFFF_FFFF_FFFF_FFFFUL
+      let ensured : #(
+        slot : EntitySlot[K, V],
+        was_new : Bool,
+      ) = self.ensure_slot_with_flag(root_creator, key)
+      let #(slot~, ..) = ensured
+      let unchanged = match slot.value {
+        Some(old) => old == value
+        None => false
+      }
+      if !unchanged {
+        let rev = rt_bump_revision(slot.durability, self.name)
+        slot.value = Some(value)
+        slot.changed_at = rev
+        slot.last_accessed_at = rev
+      }
+      EntityId::new(self.table_id, slot.slot_idx)
+    }
+  }
+}
+
+///|
+/// Removes a root-created entity (created outside any query) by key,
+/// returning `true` if a live entity was tombstoned.
+pub fn[K : Eq + Hash, V] EntityTable::remove(
+  self : EntityTable[K, V],
+  key : K,
+) -> Bool raise CambiumError {
+  given _rt : Runtime = self.rt
+  rt_guard_outside_query(self.name)
+  let root_creator = 0xFFFF_FFFF_FFFF_FFFFUL
+  match self.by_creator_key.get((root_creator, key)) {
+    None => false
+    Some(slot) =>
+      match slot.value {
+        None => false
+        Some(_) => {
+          let rev = rt_bump_revision(slot.durability, self.name)
+          slot.value = None
+          slot.changed_at = rev
+          slot.last_accessed_at = rev
+          true
+        }
+      }
+  }
+}
+
+///|
+/// Reads the value of `id`, recording a fine-grained dependency on that single
+/// entity slot. Returns `None` if the entity was tombstoned or evicted.
+pub fn[K, V] EntityTable::get(self : EntityTable[K, V], id : EntityId) -> V? {
+  given _rt : Runtime = self.rt
+  guard id.belongs_to(self.table_id) else {
+    abort("EntityId belongs to a different EntityTable")
+  }
+  match self.by_idx.get(id.raw) {
+    None => None
+    Some(slot) => {
+      slot.last_accessed_at = rt_revision()
+      let is_self_creator = match rt_top_executing_frame() {
+        Some(f) => f.id.key() == slot.creator_key
+        None => false
+      }
+      if !is_self_creator {
+        let dep_id : DepId = {
+          table_id: self.table_id,
+          slot_idx: slot.slot_idx,
+        }
+        let dep_dur : Durability = if self.staged_touched.contains(
+          slot.creator_key,
+        ) {
+          if rt_in_cycle() {
+            self.rt.mark_top_frame_fixpoint_tainted()
+          }
+          Durability::Low
+        } else {
+          slot.durability
+        }
+        rt_record_dep(dep_id, dep_dur)
+      }
+      slot.value
+    }
+  }
+}
+
+///|
+/// Returns the identity key `K` associated with `id`, or `None` if `id`
+/// belongs to another table or has been swept.
+pub fn[K, V] EntityTable::key_of(
+  self : EntityTable[K, V],
+  id : EntityId,
+) -> K? {
+  if !id.belongs_to(self.table_id) {
+    return None
+  }
+  self.by_idx.get(id.raw).map(s => s.key)
+}
+
+///|
+/// Returns `true` if `id` currently holds a live (non-tombstoned) value.
+pub fn[K, V] EntityTable::is_live(
+  self : EntityTable[K, V],
+  id : EntityId,
+) -> Bool {
+  if !id.belongs_to(self.table_id) {
+    return false
+  }
+  match self.by_idx.get(id.raw) {
+    Some(slot) => slot.value is Some(_)
+    None => false
+  }
+}
+
+///|
+/// Returns the number of currently live (non-tombstoned) entities.
+pub fn[K, V] EntityTable::live_length(self : EntityTable[K, V]) -> Int32 {
+  let mut count : Int32 = 0
+  for _, slot in self.by_idx {
+    if slot.value is Some(_) {
+      count += 1
+    }
+  }
+  count
+}
+
+///|
+/// Returns the number of tracked slots (live + tombstoned not yet swept).
+pub fn[K, V] EntityTable::length(self : EntityTable[K, V]) -> Int32 {
+  self.by_idx.length()
+}

@@ -1,0 +1,507 @@
+///|
+/// Associated-type specification for a tracked base `Input[Self::Key, Self::Value]`
+/// table, binding key type, value type, default fallback, diagnostic name, and
+/// default durability together at the type level.
+pub(open) trait InputSpec {
+  type Key
+  type Value
+  fn input_name(self : Self) -> String
+  fn default_durability(self : Self) -> @cambium.Durability
+  fn key_label(self : Self, key : Self::Key) -> String
+  fn default_value(self : Self) -> Self::Value
+}
+
+///|
+/// Associated-type incremental query specification binding `Key`, `Output`,
+/// cache metadata, and demand-driven raising computation together.
+pub(open) trait Query {
+  type Key
+  type Output
+  fn query_name(self : Self) -> String
+  fn lru_capacity(self : Self) -> Int32
+  fn compute_fn(
+    self : Self,
+  ) -> ((Self::Key) -> Self::Output raise @cambium.CambiumError)
+}
+
+///|
+/// Associated-type monotone fixpoint query specification resolving dependency
+/// cycles iteratively starting from `initial(key)` up to `max_iterations()`.
+pub(open) trait FixpointQuery {
+  type Key
+  type Output
+  fn query_name(self : Self) -> String
+  fn initial(self : Self, key : Self::Key) -> Self::Output
+  fn max_iterations(self : Self) -> Int32
+  fn compute_fn(
+    self : Self,
+  ) -> ((Self::Key) -> Self::Output raise @cambium.CambiumError)
+}
+
+///|
+/// Associated-type cycle-recovering query specification producing a fallback
+/// value from the detected cycle chain.
+pub(open) trait RecoverableQuery {
+  type Key
+  type Output
+  fn query_name(self : Self) -> String
+  fn recover(
+    self : Self,
+    key : Self::Key,
+    cycle : Array[String],
+  ) -> Self::Output
+  fn compute_fn(
+    self : Self,
+  ) -> ((Self::Key) -> Self::Output raise @cambium.CambiumError)
+}
+
+///|
+/// Structural memo-key equality and hashing capability discharged over
+/// `NamedTuple` rows, positional `Tuple`s, and `FromStruct[T]` record structs
+/// via `All[R, QueryKey]` in `cambium/row`.
+pub(open) trait QueryKey {
+  fn key_eq(Self, Self) -> Bool
+  fn key_hash(Self, Hasher) -> Unit
+}
+
+///|
+pub impl QueryKey for Unit with fn key_eq(_self, _other) {
+  true
+}
+
+///|
+pub impl QueryKey for Unit with fn key_hash(_self, hasher) {
+  hasher.combine_int(0)
+}
+
+///|
+pub impl QueryKey for Bool with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for Bool with fn key_hash(self, hasher) {
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for Byte with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for Byte with fn key_hash(self, hasher) {
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for Char with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for Char with fn key_hash(self, hasher) {
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for Int16 with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for Int16 with fn key_hash(self, hasher) {
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for UInt16 with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for UInt16 with fn key_hash(self, hasher) {
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for Int32 with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for Int32 with fn key_hash(self, hasher) {
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for UInt32 with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for UInt32 with fn key_hash(self, hasher) {
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for Int64 with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for Int64 with fn key_hash(self, hasher) {
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for UInt64 with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for UInt64 with fn key_hash(self, hasher) {
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for String with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for String with fn key_hash(self, hasher) {
+  hasher.combine_int(self.length())
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for Bytes with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for Bytes with fn key_hash(self, hasher) {
+  hasher.combine_int(self.length())
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for @cambium.EntityId with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for @cambium.EntityId with fn key_hash(self, hasher) {
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for @cambium.InternId with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for @cambium.InternId with fn key_hash(self, hasher) {
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for @cambium.Revision with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for @cambium.Revision with fn key_hash(self, hasher) {
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl QueryKey for @cambium.Durability with fn key_eq(self, other) {
+  self == other
+}
+
+///|
+pub impl QueryKey for @cambium.Durability with fn key_hash(self, hasher) {
+  Hash::hash_combine(self, hasher)
+}
+
+///|
+pub impl[T : QueryKey] QueryKey for T? with fn key_eq(self, other) {
+  match (self, other) {
+    (None, None) => true
+    (Some(a), Some(b)) => QueryKey::key_eq(a, b)
+    _ => false
+  }
+}
+
+///|
+pub impl[T : QueryKey] QueryKey for T? with fn key_hash(self, hasher) {
+  match self {
+    None => hasher.combine_int(0)
+    Some(v) => {
+      hasher.combine_int(1)
+      QueryKey::key_hash(v, hasher)
+    }
+  }
+}
+
+///|
+pub impl[T : QueryKey] QueryKey for Array[T] with fn key_eq(self, other) {
+  if self.length() != other.length() {
+    return false
+  }
+  for i in 0..<self.length() {
+    if !QueryKey::key_eq(self[i], other[i]) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+pub impl[T : QueryKey] QueryKey for Array[T] with fn key_hash(self, hasher) {
+  hasher.combine_int(self.length())
+  for item in self {
+    QueryKey::key_hash(item, hasher)
+  }
+}
+
+///|
+/// Registers a typed `@cambium.Input[S::Key, S::Value]` from an associated-type
+/// `InputSpec` using ambient `using (rt : @cambium.Runtime)` (monomorphized via
+/// `#graft.monomorph`).
+#graft.monomorph
+pub fn[S : InputSpec] register_input(spec : S) using (
+  rt : @cambium.Runtime,
+) -> @cambium.Input[S::Key, S::Value] {
+  rt.new_input(name=spec.input_name(), durability=spec.default_durability())
+}
+
+///|
+/// Reads `key` from `tbl` falling back to `spec.default_value()`, binding the
+/// input table to its associated-type `InputSpec`.
+#graft.monomorph
+pub fn[S : InputSpec] read_input_or_default(
+  spec : S,
+  tbl : @cambium.Input[S::Key, S::Value],
+  key : S::Key,
+) -> S::Value {
+  tbl.get_or(key, spec.default_value())
+}
+
+///|
+/// Formats a diagnostic status summary for `key` using `spec.input_name()` and
+/// `spec.key_label(key)`.
+#graft.monomorph
+pub fn[S : InputSpec] describe_input_key(
+  spec : S,
+  tbl : @cambium.Input[S::Key, S::Value],
+  key : S::Key,
+) -> String {
+  let state = if tbl.contains(key) { "present" } else { "absent" }
+  "\{spec.input_name()}[\{spec.key_label(key)}]:\{state}"
+}
+
+///|
+/// Registers a memoized query table from an associated-type `Query` impl using
+/// ambient `using (rt : @cambium.Runtime)` (monomorphized via `#graft.monomorph`),
+/// preserving automatic dependency tracking, early cutoff, durability
+/// propagation, and cycle checks.
+#graft.monomorph
+pub fn[Q : Query] register_query(query : Q) using (
+  rt : @cambium.Runtime,
+) -> @cambium.Memo[Q::Key, Q::Output] {
+  rt.new_memo(
+    name=query.query_name(),
+    lru_capacity=query.lru_capacity(),
+    query.compute_fn(),
+  )
+}
+
+///|
+/// Registers a monotone fixpoint memoized query from an associated-type
+/// `FixpointQuery` impl using ambient `using (rt : @cambium.Runtime)`
+/// (monomorphized via `#graft.monomorph`).
+#graft.monomorph
+pub fn[Q : FixpointQuery] register_fixpoint(query : Q) using (
+  rt : @cambium.Runtime,
+) -> @cambium.Memo[Q::Key, Q::Output] {
+  rt.new_memo_fixpoint(
+    name=query.query_name(),
+    initial=key => query.initial(key),
+    max_iterations=query.max_iterations(),
+    query.compute_fn(),
+  )
+}
+
+///|
+/// Registers a cycle-recovering memoized query from an associated-type
+/// `RecoverableQuery` impl using ambient `using (rt : @cambium.Runtime)`
+/// (monomorphized via `#graft.monomorph`).
+#graft.monomorph
+pub fn[Q : RecoverableQuery] register_recoverable(query : Q) using (
+  rt : @cambium.Runtime,
+) -> @cambium.Memo[Q::Key, Q::Output] {
+  rt.new_memo_with_recovery(
+    name=query.query_name(),
+    recover=(key, chain) => query.recover(key, chain),
+    query.compute_fn(),
+  )
+}
+
+///|
+/// Creates a tracked `@cambium.Input[K, V]` using ambient `@cambium.Runtime`.
+pub fn[K : Eq + Hash, V] input(name : String) using (
+  rt : @cambium.Runtime,
+) -> @cambium.Input[K, V] {
+  rt.new_input(name~)
+}
+
+///|
+/// Creates a tracked `@cambium.Input[K, V]` with explicit `durability` using
+/// ambient `@cambium.Runtime`.
+pub fn[K : Eq + Hash, V] input_with_durability(
+  name : String,
+  durability : @cambium.Durability,
+) using (rt : @cambium.Runtime) -> @cambium.Input[K, V] {
+  rt.new_input(name~, durability~)
+}
+
+///|
+/// Creates a memoized query `@cambium.Memo[K, V]` using ambient `@cambium.Runtime`.
+pub fn[K : Eq + Hash, V : Eq] memo(
+  name : String,
+  compute : (K) -> V raise @cambium.CambiumError,
+) using (rt : @cambium.Runtime) -> @cambium.Memo[K, V] {
+  rt.new_memo(name~, compute)
+}
+
+///|
+/// Creates a memoized query with bounded LRU capacity using ambient `@cambium.Runtime`.
+pub fn[K : Eq + Hash, V : Eq] memo_lru(
+  name : String,
+  lru_capacity : Int32,
+  compute : (K) -> V raise @cambium.CambiumError,
+) using (rt : @cambium.Runtime) -> @cambium.Memo[K, V] {
+  rt.new_memo(name~, lru_capacity~, compute)
+}
+
+///|
+/// Creates a fixpoint memoized query using ambient `@cambium.Runtime`.
+pub fn[K : Eq + Hash, V : Eq] memo_fixpoint(
+  name : String,
+  initial : (K) -> V,
+  max_iterations : Int32,
+  compute : (K) -> V raise @cambium.CambiumError,
+) using (rt : @cambium.Runtime) -> @cambium.Memo[K, V] {
+  rt.new_memo_fixpoint(name~, initial~, max_iterations~, compute)
+}
+
+///|
+/// Creates a cycle-recovering memoized query using ambient `@cambium.Runtime`.
+pub fn[K : Eq + Hash, V : Eq] memo_with_recovery(
+  name : String,
+  recover : (K, Array[String]) -> V,
+  compute : (K) -> V raise @cambium.CambiumError,
+) using (rt : @cambium.Runtime) -> @cambium.Memo[K, V] {
+  rt.new_memo_with_recovery(name~, recover~, compute)
+}
+
+///|
+/// Creates a tracked `@cambium.EntityTable[K, V]` using ambient `@cambium.Runtime`.
+pub fn[K : Eq + Hash, V] entity_table(name : String) using (
+  rt : @cambium.Runtime,
+) -> @cambium.EntityTable[K, V] {
+  rt.new_entity_table(name~)
+}
+
+///|
+/// Creates a slot-scoped `@cambium.Accumulator[T]` using ambient `@cambium.Runtime`.
+pub fn[T] accumulator(name : String) using (
+  rt : @cambium.Runtime,
+) -> @cambium.Accumulator[T] {
+  rt.new_accumulator(name~)
+}
+
+///|
+/// Creates an `@cambium.Interner[V]` using ambient `@cambium.Runtime`.
+pub fn[V : Eq + Hash] interner() using (
+  rt : @cambium.Runtime,
+) -> @cambium.Interner[V] {
+  rt.new_interner()
+}
+
+///|
+/// Returns the current `@cambium.Revision` from ambient `@cambium.Runtime`.
+pub fn current_revision() using (rt : @cambium.Runtime) -> @cambium.Revision {
+  rt.revision()
+}
+
+///|
+/// Checks cancellation on ambient `@cambium.Runtime`.
+pub fn check_cancelled() using (
+  rt : @cambium.Runtime,
+) -> Unit raise @cambium.CambiumError {
+  rt.check_cancelled()
+}
+
+///|
+/// Coalesces input mutations inside `f` under a single revision on ambient `@cambium.Runtime`.
+pub fn batch(f : () -> Unit raise @cambium.CambiumError) using (
+  rt : @cambium.Runtime,
+) -> Bool raise @cambium.CambiumError {
+  rt.batch(f)
+}
+
+///|
+/// Runs `f` without recording dependencies in ambient `@cambium.Runtime`.
+pub fn[T] untracked(f : () -> T raise @cambium.CambiumError) using (
+  rt : @cambium.Runtime,
+) -> T raise @cambium.CambiumError {
+  rt.untracked(f)
+}
+
+///|
+/// Reclaims stale slots at current revision on ambient `@cambium.Runtime`.
+pub fn sweep() using (
+  rt : @cambium.Runtime,
+) -> @cambium.SweepStats raise @cambium.CambiumError {
+  rt.sweep()
+}
+
+///|
+/// Reclaims stale slots strictly older than `min_revision` on ambient `@cambium.Runtime`.
+pub fn sweep_before(min_revision : @cambium.Revision) using (
+  rt : @cambium.Runtime,
+) -> @cambium.SweepStats raise @cambium.CambiumError {
+  rt.sweep(min_revision~)
+}
+
+///|
+/// Reclaims slots older than `revisions` revisions on ambient `@cambium.Runtime`.
+pub fn sweep_older_than(revisions : Int64) using (
+  rt : @cambium.Runtime,
+) -> @cambium.SweepStats raise @cambium.CambiumError {
+  rt.sweep_older_than(revisions)
+}
+
+///|
+/// Returns instrumentation counters from ambient `@cambium.Runtime`.
+pub fn stats() using (rt : @cambium.Runtime) -> @cambium.Stats {
+  rt.stats()
+}
+
+///|
+/// Checks all internal invariants of ambient `@cambium.Runtime`.
+pub fn audit_invariants() using (rt : @cambium.Runtime) -> Array[String] {
+  rt.audit_invariants()
+}
+
+///|
+/// Clears all memo caches on ambient `@cambium.Runtime`.
+pub fn clear_caches() using (
+  rt : @cambium.Runtime,
+) -> Unit raise @cambium.CambiumError {
+  rt.clear_caches()
+}

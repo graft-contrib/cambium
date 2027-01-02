@@ -1,0 +1,75 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/cambium/query"
+
+import {
+  "graft-contrib/cambium",
+}
+
+// Values
+pub fn[T] accumulator(String, @cambium.Runtime) -> @cambium.Accumulator[T]
+
+pub fn audit_invariants(@cambium.Runtime) -> Array[String]
+
+pub fn batch(() -> Unit raise @cambium.CambiumError, @cambium.Runtime) -> Bool raise @cambium.CambiumError
+
+pub fn check_cancelled(@cambium.Runtime) -> Unit raise @cambium.CambiumError
+
+pub fn clear_caches(@cambium.Runtime) -> Unit raise @cambium.CambiumError
+
+pub fn current_revision(@cambium.Runtime) -> @cambium.Revision
+
+pub fn[K : Eq + Hash, V] entity_table(String, @cambium.Runtime) -> @cambium.EntityTable[K, V]
+
+pub fn[K : Eq + Hash, V] input(String, @cambium.Runtime) -> @cambium.Input[K, V]
+
+pub fn[K : Eq + Hash, V] input_with_durability(String, @cambium.Durability, @cambium.Runtime) -> @cambium.Input[K, V]
+
+pub fn[V : Eq + Hash] interner(@cambium.Runtime) -> @cambium.Interner[V]
+
+pub fn[K : Eq + Hash, V : Eq] memo(String, (K) -> V raise @cambium.CambiumError, @cambium.Runtime) -> @cambium.Memo[K, V]
+
+pub fn[K : Eq + Hash, V : Eq] memo_fixpoint(String, (K) -> V, Int32, (K) -> V raise @cambium.CambiumError, @cambium.Runtime) -> @cambium.Memo[K, V]
+
+pub fn[K : Eq + Hash, V : Eq] memo_lru(String, Int32, (K) -> V raise @cambium.CambiumError, @cambium.Runtime) -> @cambium.Memo[K, V]
+
+pub fn[K : Eq + Hash, V : Eq] memo_with_recovery(String, (K, Array[String]) -> V, (K) -> V raise @cambium.CambiumError, @cambium.Runtime) -> @cambium.Memo[K, V]
+
+pub fn stats(@cambium.Runtime) -> @cambium.Stats
+
+pub fn sweep(@cambium.Runtime) -> @cambium.SweepStats raise @cambium.CambiumError
+
+pub fn sweep_before(@cambium.Revision, @cambium.Runtime) -> @cambium.SweepStats raise @cambium.CambiumError
+
+pub fn sweep_older_than(Int64, @cambium.Runtime) -> @cambium.SweepStats raise @cambium.CambiumError
+
+pub fn[T] untracked(() -> T raise @cambium.CambiumError, @cambium.Runtime) -> T raise @cambium.CambiumError
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits
+pub(open) trait QueryKey {
+  fn key_eq(Self, Self) -> Bool
+  fn key_hash(Self, Hasher) -> Unit
+}
+pub impl QueryKey for Unit
+pub impl QueryKey for Bool
+pub impl QueryKey for Byte
+pub impl QueryKey for Char
+pub impl QueryKey for Int32
+pub impl QueryKey for Int16
+pub impl QueryKey for Int64
+pub impl QueryKey for UInt32
+pub impl QueryKey for UInt16
+pub impl QueryKey for UInt64
+pub impl QueryKey for String
+pub impl[T : QueryKey] QueryKey for T?
+pub impl QueryKey for Bytes
+pub impl QueryKey for @cambium.Durability
+pub impl QueryKey for @cambium.EntityId
+pub impl QueryKey for @cambium.InternId
+pub impl QueryKey for @cambium.Revision
+pub impl[T : QueryKey] QueryKey for Array[T]

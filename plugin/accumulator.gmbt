@@ -1,0 +1,192 @@
+///|
+fn accumulator_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    "cambium::accumulator",
+    keys=[
+      @schema.AttrKeySpec::new(
+        "name",
+        Str,
+        doc="Diagnostic label for the underlying `Accumulator` table (defaults to the type name).",
+      ),
+      @schema.AttrKeySpec::new(
+        "pub",
+        Bool,
+        doc="Overrides visibility of generated accumulator methods (defaults to the type's visibility).",
+      ),
+      @schema.AttrKeySpec::new(
+        "pkg",
+        Str,
+        doc="Custom import alias for `graft-contrib/cambium` (defaults to `cambium`).",
+      ),
+    ],
+  )
+}
+
+///|
+fn emit_accumulator_type(
+  name : String,
+  is_pub : Bool,
+  explicit_pkg : String?,
+  slot_key : String,
+  acc_label : String,
+) -> @elab.Quote {
+  let name_id = raw_id(name)
+  let err_ty = raw_id("CambiumAccErr_\{name}")
+  let slot_fn = raw_id("__cambium_acc_slot_\{name}")
+  let vis = vis_q(is_pub)
+  let acc_ty = cambium_sym(explicit_pkg, "Accumulator")
+  let rt_ty = cambium_sym(explicit_pkg, "Runtime")
+  let memo_ty = cambium_sym(explicit_pkg, "Memo")
+  let err_sym = cambium_sym(explicit_pkg, "CambiumError")
+  let slot_key_lit = @elab.Lit::str(slot_key)
+  let acc_label_lit = @elab.Lit::str(acc_label)
+  let mismatch_lit = @elab.Lit::str(
+    "cambium::accumulator slot mismatch for '\{name}'",
+  )
+  let sink = ItemSink::new(is_pub)
+
+  sink.push(
+    @graft.quote! {
+      priv suberror $err_ty {
+        $err_ty($acc_ty[$name_id])
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      fn $slot_fn(__cambium_rt : $rt_ty) -> $acc_ty[$name_id] {
+        match __cambium_rt.get_or_init_slot($slot_key_lit, () => {
+          $err_ty(__cambium_rt.new_accumulator(name=$acc_label_lit))
+        }) {
+          $err_ty(__cambium_a) => __cambium_a
+          _ => abort($mismatch_lit)
+        }
+      }
+    },
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::push(
+        self : $name_id,
+      ) using (__cambium_rt : $rt_ty) -> Unit {
+        $slot_fn(__cambium_rt).push(self)
+      }
+    },
+    doc="Pushes `self` onto the `\{name}` accumulator in the active query frame.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::push_all(
+        values : ArrayView[$name_id],
+      ) using (__cambium_rt : $rt_ty) -> Unit {
+        $slot_fn(__cambium_rt).push_all(values)
+      }
+    },
+    doc="Pushes all `values` onto the `\{name}` accumulator in the active query frame.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn[K : Eq + Hash, V] $name_id::accumulated(
+        memo : $memo_ty[K, V],
+        key : K,
+      ) using (__cambium_rt : $rt_ty) -> Array[$name_id] raise $err_sym {
+        $slot_fn(__cambium_rt).accumulated(memo, key)
+      }
+    },
+    doc="Collects all `\{name}` values accumulated transitively under `memo(key)`.",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn[K : Eq + Hash, V] $name_id::accumulated_direct(
+        memo : $memo_ty[K, V],
+        key : K,
+      ) using (__cambium_rt : $rt_ty) -> Array[$name_id] raise $err_sym {
+        $slot_fn(__cambium_rt).accumulated_direct(memo, key)
+      }
+    },
+    doc="Collects `\{name}` values pushed directly by `memo(key)` (non-transitive).",
+  )
+  sink.push(
+    @graft.quote! {
+      $(vis)fn $name_id::accumulator() using (__cambium_rt : $rt_ty) -> $acc_ty[$name_id] {
+        $slot_fn(__cambium_rt)
+      }
+    },
+    doc="Returns the underlying `Accumulator[\{name}]` handle attached to ambient `Runtime`.",
+  )
+
+  sink.finish()
+}
+
+///|
+/// Attribute elaborator `#@cambium.accumulator(...)` for decentralized
+/// accumulators on `struct`, `enum`, or `type` declarations backed by a lazy
+/// per-`Runtime` `Accumulator[T]`.
+#graft.decl_elab("accumulator")
+pub fn elab_accumulator(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (name, is_pub, type_params, target, args, span) : (
+    String,
+    Bool,
+    Array[String],
+    @elab.DeclView,
+    @elab.Syntax,
+    @elab.Span,
+  ) = match site {
+    Attr(target=Struct(sv) as t, args~, span~, ..) =>
+      (sv.name, sv.vis.is_pub(), sv.type_params, t, args, span)
+    Attr(target=Enum(ev) as t, args~, span~, ..) =>
+      (ev.name, ev.vis.is_pub(), ev.type_params, t, args, span)
+    Attr(target=TypeAlias(tv) as t, args~, span~, ..) =>
+      (tv.name, tv.vis.is_pub(), tv.type_params, t, args, span)
+    Attr(span~, ..) =>
+      raise fail_plugin(
+        "cambium::accumulator only applies to `struct`, `enum`, or `type` declarations",
+        span~,
+      )
+    _ =>
+      raise fail_plugin(
+        "cambium::accumulator only applies to `struct`, `enum`, or `type` declarations",
+      )
+  }
+  if !type_params.is_empty() {
+    raise fail_plugin(
+      "cambium::accumulator type '\{name}' must be non-generic (found \{type_params.length()} type parameter(s))",
+      span~,
+    )
+  }
+  let parsed = accumulator_schema().parse(args)
+  let acc_label = match parsed.get_str("name") {
+    Some(n) if !n.trim().is_empty() => n.trim().to_owned()
+    _ => name
+  }
+  let pkg_name = ctx.query().pkg_name()
+  let explicit_pkg = normalize_explicit_pkg(parsed.get_str("pkg"))
+  let slot_key = make_slot_key(pkg_name, name, "accumulator")
+  let out_pub = match parsed.get_bool("pub") {
+    Some(b) => b
+    None => is_pub
+  }
+  let quote = emit_accumulator_type(
+    name,
+    out_pub,
+    explicit_pkg,
+    slot_key,
+    acc_label,
+  )
+  parsed.record_ide(ctx, target~)
+  let detail = "accumulator(\{name})"
+  @elab.DeclOut::items(quote, detail~)
+}
+
+///|
+/// Cursor-time LSP completions, hovers, and semantic tokens for `#@cambium.accumulator(...)`.
+#graft.ide_elab("accumulator")
+pub fn ide_accumulator(
+  ctx : @elab.IdeCtx,
+  site : @elab.IdeSite,
+) -> @elab.IdeOut {
+  accumulator_schema().ide(ctx, site)
+}

@@ -1,0 +1,69 @@
+///|
+/// Kind of dependency-graph node captured in a `RuntimeSnapshot`.
+#derive(Compare, Eq, Hash, Debug)
+pub(all) enum SnapshotNodeKind {
+  Input
+  Memo
+  Entity
+  Accumulator
+}
+
+///|
+/// Pure-data snapshot of a single tracked slot and its dependency labels.
+#derive(Eq, Debug)
+pub(all) struct SnapshotNode {
+  kind : SnapshotNodeKind
+  table : String
+  label : String
+  changed_at : Revision
+  verified_at : Revision
+  durability : Durability
+  live : Bool
+  deps : Array[String]
+}
+
+///|
+/// Pure-data snapshot of a `Runtime`'s revision watermarks and dependency graph,
+/// suitable for offline inspection or external persistence layers.
+#derive(Eq, Debug)
+pub(all) struct RuntimeSnapshot {
+  revision : Revision
+  last_changed_low : Revision
+  last_changed_medium : Revision
+  last_changed_high : Revision
+  nodes : Array[SnapshotNode]
+}
+
+///|
+/// Exports a pure-data snapshot of this `Runtime`'s revisions, durability
+/// watermarks, and all tracked input, memo, entity, and accumulator nodes.
+pub fn Runtime::export_snapshot(self : Runtime) -> RuntimeSnapshot {
+  let nodes : Array[SnapshotNode] = []
+  for ops in self.tables {
+    (ops.collect_snapshot)(nodes)
+  }
+  {
+    revision: Revision::from_raw(self.revision),
+    last_changed_low: Revision::from_raw(self.last_changed_by_durability[0]),
+    last_changed_medium: Revision::from_raw(self.last_changed_by_durability[1]),
+    last_changed_high: Revision::from_raw(self.last_changed_by_durability[2]),
+    nodes,
+  }
+}
+
+///|
+/// Advances this `Runtime`'s revision floor to at least `rev` (typically when
+/// hydrating a fresh runtime from persisted state).
+///
+/// Raises `CambiumError::MutationDuringQuery` if invoked inside an active query.
+pub fn Runtime::seed_revision(
+  self : Runtime,
+  rev : Revision,
+) -> Unit raise CambiumError {
+  if !self.active_stack.is_empty() {
+    raise MutationDuringQuery("seed_revision")
+  }
+  if rev.raw > self.revision {
+    self.revision = rev.raw
+  }
+}

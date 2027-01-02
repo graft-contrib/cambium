@@ -1,0 +1,284 @@
+///|
+#warnings("-struct_never_constructed")
+struct SourceInputSpec {}
+
+///|
+impl InputSpec for SourceInputSpec {
+  type Key = String
+  type Value = String
+  fn input_name(_self) {
+    "sources"
+  }
+  fn default_durability(_self) {
+    @cambium.Durability::Low
+  }
+  fn key_label(_self, key) {
+    key
+  }
+  fn default_value(_self) {
+    ""
+  }
+}
+
+///|
+#warnings("-struct_never_constructed")
+struct StdlibInputSpec {}
+
+///|
+impl InputSpec for StdlibInputSpec {
+  type Key = String
+  type Value = Int32
+  fn input_name(_self) {
+    "stdlib"
+  }
+  fn default_durability(_self) {
+    @cambium.Durability::High
+  }
+  fn key_label(_self, key) {
+    key
+  }
+  fn default_value(_self) {
+    0
+  }
+}
+
+///|
+struct TokenizeQuery {
+  sources : @cambium.Input[String, String]
+}
+
+///|
+impl Query for TokenizeQuery {
+  type Key = String
+  type Output = Array[String]
+  fn query_name(_self) {
+    "tokenize"
+  }
+  fn lru_capacity(_self) {
+    16
+  }
+  fn compute_fn(self) {
+    file => {
+      let text = read_input_or_default(SourceInputSpec::{ }, self.sources, file)
+      let out : Array[String] = []
+      for part in text.split(" ") {
+        let tok = part.to_owned().trim().to_owned()
+        if !tok.is_empty() {
+          out.push(tok)
+        }
+      }
+      out
+    }
+  }
+}
+
+///|
+struct SymbolCountQuery {
+  tokens : @cambium.Memo[String, Array[String]]
+  stdlib : @cambium.Input[String, Int32]
+}
+
+///|
+impl Query for SymbolCountQuery {
+  type Key = String
+  type Output = Int32
+  fn query_name(_self) {
+    "symbol_count"
+  }
+  fn lru_capacity(_self) {
+    0
+  }
+  fn compute_fn(self) {
+    file => {
+      let toks = self.tokens.get(file)
+      let base = read_input_or_default(
+        StdlibInputSpec::{ },
+        self.stdlib,
+        "prelude",
+      )
+      toks.length() + base
+    }
+  }
+}
+
+///|
+struct MonotoneReachQuery {
+  limit : @cambium.Input[Unit, Int32]
+  self_memo : Ref[@cambium.Memo[Unit, Int32]?]
+}
+
+///|
+impl FixpointQuery for MonotoneReachQuery {
+  type Key = Unit
+  type Output = Int32
+  fn query_name(_self) {
+    "reach_fixpoint"
+  }
+  fn initial(_self, _key) {
+    0
+  }
+  fn max_iterations(_self) {
+    16
+  }
+  fn compute_fn(self) {
+    key => {
+      let cur = self.self_memo.val.unwrap().get(key)
+      let bound = self.limit.get_or((), 0)
+      if cur < bound { cur + 1 } else { cur }
+    }
+  }
+}
+
+///|
+struct CycleRecoverQuery {
+  self_memo : Ref[@cambium.Memo[String, String]?]
+}
+
+///|
+impl RecoverableQuery for CycleRecoverQuery {
+  type Key = String
+  type Output = String
+  fn query_name(_self) {
+    "cycle_recover"
+  }
+  fn recover(_self, key, chain) {
+    "recovered:\{key}:\{chain.length()}"
+  }
+  fn compute_fn(self) {
+    key => self.self_memo.val.unwrap().get(key)
+  }
+}
+
+///|
+test "associated-type InputSpec, Query, FixpointQuery, and RecoverableQuery with monomorph" {
+  given _rt : @cambium.Runtime = @cambium.Runtime::new()
+  let sources = register_input(SourceInputSpec::{ })
+  let stdlib = register_input(StdlibInputSpec::{ })
+  let tokens = register_query(TokenizeQuery::{ sources, })
+  let sym_count = register_query(SymbolCountQuery::{ tokens, stdlib, })
+
+  let _ = sources.set("main.mbt", "fn main")
+  let _ = stdlib.set("prelude", 10)
+  assert_eq(
+    describe_input_key(SourceInputSpec::{ }, sources, "main.mbt"),
+    "sources[main.mbt]:present",
+  )
+  assert_eq(
+    describe_input_key(SourceInputSpec::{ }, sources, "missing.mbt"),
+    "sources[missing.mbt]:absent",
+  )
+  assert_eq(sym_count.get("main.mbt"), 12)
+
+  // Whitespace-only edit triggers early cutoff in `tokens`, skipping `sym_count` recomputation.
+  let recomps_before = stats().recomputations
+  let _ = sources.set("main.mbt", "  fn   main  ")
+  assert_eq(sym_count.get("main.mbt"), 12)
+  assert_true(stats().early_cutoffs >= 1)
+  assert_eq(stats().recomputations, recomps_before + 1)
+
+  // FixpointQuery convergence.
+  let limit : @cambium.Input[Unit, Int32] = input("limit")
+  let _ = limit.set((), 4)
+  let fp_ref : Ref[@cambium.Memo[Unit, Int32]?] = { val: None, }
+  let fp = register_fixpoint(MonotoneReachQuery::{ limit, self_memo: fp_ref, })
+  fp_ref.val = Some(fp)
+  assert_eq(fp.get(()), 4)
+
+  // RecoverableQuery fallback on self-cycle.
+  let rec_ref : Ref[@cambium.Memo[String, String]?] = { val: None, }
+  let rec = register_recoverable(CycleRecoverQuery::{ self_memo: rec_ref, })
+  rec_ref.val = Some(rec)
+  assert_eq(rec.get("a"), "recovered:a:2")
+  assert_eq(audit_invariants(), [])
+}
+
+///|
+/// Recursive incremental compiler pipeline using `using (rt : @cambium.Runtime)`
+/// with zero manual `rt` parameter drilling across `parse`, `resolve`, and `typecheck`.
+struct CompilerTables {
+  parse_memo : @cambium.Memo[String, Array[String]]
+  resolve_memo : @cambium.Memo[String, Int32]
+  typecheck_memo : @cambium.Memo[String, String]
+}
+
+///|
+fn parse_file(tables : CompilerTables, file : String) using (
+  rt : @cambium.Runtime,
+) -> Array[String] raise @cambium.CambiumError {
+  check_cancelled()
+  tables.parse_memo.get(file)
+}
+
+///|
+fn resolve_file(tables : CompilerTables, file : String) using (
+  rt : @cambium.Runtime,
+) -> Int32 raise @cambium.CambiumError {
+  check_cancelled()
+  tables.resolve_memo.get(file)
+}
+
+///|
+fn typecheck_file(tables : CompilerTables, file : String) using (
+  rt : @cambium.Runtime,
+) -> String raise @cambium.CambiumError {
+  check_cancelled()
+  tables.typecheck_memo.get(file)
+}
+
+///|
+test "using/given recursive incremental compiler passes with zero rt drilling" {
+  given _rt : @cambium.Runtime = @cambium.Runtime::new()
+  let sources : @cambium.Input[String, String] = input("sources")
+  let imports : @cambium.Input[String, Array[String]] = input("imports")
+  let parse_memo = memo(
+    "parse",
+    file => {
+      let raw = sources.get_or(file, "")
+      let toks : Array[String] = []
+      for p in raw.split(" ") {
+        let s = p.to_owned().trim().to_owned()
+        if !s.is_empty() {
+          toks.push(s)
+        }
+      }
+      toks
+    },
+  )
+  let resolve_ref : Ref[@cambium.Memo[String, Int32]?] = { val: None, }
+  let resolve_memo = memo(
+    "resolve",
+    file => {
+      let mut count = parse_memo.get(file).length()
+      for dep in imports.get_or(file, []) {
+        count += resolve_ref.val.unwrap().get(dep)
+      }
+      count
+    },
+  )
+  resolve_ref.val = Some(resolve_memo)
+  let typecheck_memo = memo(
+    "typecheck",
+    file => {
+      let n = resolve_memo.get(file)
+      "\{file}:ok(\{n})"
+    },
+  )
+  let tables : CompilerTables = { parse_memo, resolve_memo, typecheck_memo, }
+
+  let _ = batch(
+    () => {
+      let _ = sources.set("lib.mbt", "pub fn helper")
+      let _ = sources.set("app.mbt", "fn main")
+      let _ = imports.set("app.mbt", ["lib.mbt"])
+    },
+  )
+
+  assert_eq(parse_file(tables, "app.mbt"), ["fn", "main"])
+  assert_eq(resolve_file(tables, "app.mbt"), 5)
+  assert_eq(typecheck_file(tables, "app.mbt"), "app.mbt:ok(5)")
+
+  // Edit `lib.mbt` semantically: `app.mbt` updates recursively.
+  let _ = sources.set("lib.mbt", "pub fn helper extra")
+  assert_eq(typecheck_file(tables, "app.mbt"), "app.mbt:ok(6)")
+  assert_eq(audit_invariants(), [])
+}
